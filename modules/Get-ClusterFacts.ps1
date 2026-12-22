@@ -38,7 +38,8 @@ function Read-AutoEncoding {
             return [System.IO.File]::ReadAllText($Path, $utf8Strict)
         }
         catch {
-            return [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::Default)
+            # rac without UTF-8 console writes OEM 866; fall back through it
+            return [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::GetEncoding(866))
         }
     }
     catch { return '' }
@@ -111,18 +112,14 @@ function Get-ClusterFacts {
     if ((Split-Path $platDir -Leaf) -ieq 'bin') { $platDir = Split-Path $platDir -Parent }
     Add-Fact 'meta' 'platform_version' (Split-Path $platDir -Leaf)
 
-    $base = @("--host=$ClusterHost", "--port=$ClusterPort")
-    if ($AgentUser   -ne '') { $base += @("--user=$AgentUser",         "--password=$AgentPassword") }
-    if ($ClusterUser -ne '') { $base += @("--cluster-user=$ClusterUser", "--cluster-pwd=$ClusterPassword") }
+    $baseOpt = @("--host=$ClusterHost", "--port=$ClusterPort")
+    if ($AgentUser   -ne '') { $baseOpt += @("--user=$AgentUser",         "--password=$AgentPassword") }
+    if ($ClusterUser -ne '') { $baseOpt += @("--cluster-user=$ClusterUser", "--cluster-pwd=$ClusterPassword") }
     Write-StackLog -Level 'INFO' -Message ("cluster: target = {0}:{1}; credentials = {2}" -f `
         $ClusterHost, $ClusterPort,
         $(if ($AgentUser -ne '' -or $ClusterUser -ne '') { 'provided' } else { 'anonymous' }))
 
     # --- generic rac runner ---------------------------------------------------
-    # rac versions differ in where global connection options may appear:
-    # layout A: rac <connection-opts> <commands> <object-opts>
-    # layout B: rac <commands> <object-opts> <connection-opts>
-    # Both are tried until one succeeds; every attempt is logged.
     function Invoke-RacProcess {
         param([string[]]$RacArgs, [string]$StdOut, [string]$StdErr)
         # run through cmd with UTF-8 codepage so rac output is readable
@@ -134,26 +131,39 @@ function Get-ClusterFacts {
         return $proc.ExitCode
     }
 
+    # The accepted connection syntax varies between platform versions:
+    #   8.5+:  positional  rac <host>:<port> <commands> <object-opts>
+    #   8.3:   options     rac --host=<h> --port=<p> <commands> <object-opts>
+    #           or         rac <commands> <object-opts> --host=<h> --port=<p>
+    # The admin server (RAS) may listen on the requested port, 1545 (8.5
+    # default) or 1540 (8.3 default) - all reasonable ports are tried.
     function Invoke-Rac {
         param([string[]]$Commands, [string[]]$ObjectOpts = @())
 
-        # rac versions differ in the accepted syntax; try until one succeeds:
-        #   A: rac <connection-opts> <commands> <object-opts>
-        #   B: rac <commands> <object-opts> <connection-opts>
-        #   C: rac server <connection-opts> <commands> <object-opts>
-        #   D: rac <commands> <object-opts>          (local defaults)
-        $layouts = @(
-            { $base + $Commands + $ObjectOpts },
-            { $Commands + $ObjectOpts + $base },
-            { @('server') + $base + $Commands + $ObjectOpts },
-            { $Commands + $ObjectOpts }
-        )
+        $ports = @($ClusterPort, 1545, 1540) | Select-Object -Unique
+
+        # positional plans per candidate port
+        $plans = New-Object System.Collections.Generic.List[object]
+        foreach ($p in $ports) {
+            $plans.Add(@("$ClusterHost`:$p") + $Commands + $ObjectOpts)
+        }
+        # option-based plans (8.3) and bare plan
+        $plans.Add($baseOpt + $Commands + $ObjectOpts)
+        $plans.Add($Commands + $ObjectOpts + $baseOpt)
+        $plans.Add($Commands + $ObjectOpts)
+
         $lastError = ''
         $attempt = 0
-        foreach ($layout in $layouts) {
+        $positionalBroken = $false
+        $refusedCount = 0
+
+        foreach ($plan in $plans) {
             $attempt++
-            $RacArgs = & $layout
-            $cmdLine = "rac " + ($RacArgs | ForEach-Object {
+            if ($positionalBroken -and $plan[0] -notmatch '^--' -and $plan[0] -match ':') {
+                # positional syntax already rejected by this rac version
+                continue
+            }
+            $cmdLine = "rac " + ($plan | ForEach-Object {
                 if ($_ -match '^--(password|cluster-pwd)=') { ($_ -split '=', 2)[0] + '=***' } else { $_ }
             }) -join ' '
             Write-StackLog -Level 'DEBUG' -Message "cluster: try $attempt [$cmdLine]"
@@ -161,7 +171,7 @@ function Get-ClusterFacts {
             $stdOut = Join-Path $env:TEMP ("rac-out-{0}.txt" -f [guid]::NewGuid().ToString('N'))
             $stdErr = Join-Path $env:TEMP ("rac-err-{0}.txt" -f [guid]::NewGuid().ToString('N'))
             try {
-                $exit = Invoke-RacProcess -RacArgs $RacArgs -StdOut $stdOut -StdErr $stdErr
+                $exit = Invoke-RacProcess -RacArgs $plan -StdOut $stdOut -StdErr $stdErr
                 $text = Read-AutoEncoding -Path $stdOut
                 Write-StackLog -Level 'DEBUG' -Message "cluster: exit code = $exit"
 
@@ -177,6 +187,15 @@ function Get-ClusterFacts {
                 Write-StackLogBlock -Level 'WARN' -Title "cluster: error output of [$cmdLine]" -Text $errText
                 if ($errText.Length -gt 300) { $errText = $errText.Substring(0, 300) }
                 $lastError = $errText
+
+                if ($errText -match 'разбора параметра') {
+                    if ($plan[0] -notmatch '^--' -and $plan[0] -match ':') {
+                        $positionalBroken = $true   # 8.3 rac: skip remaining positional plans
+                    }
+                }
+                elseif ($errText -match 'отверг запрос|connection refused|не удается установить подключение') {
+                    $refusedCount++
+                }
             }
             catch {
                 $lastError = $_.Exception.Message
@@ -187,7 +206,11 @@ function Get-ClusterFacts {
             }
         }
 
-        # all layouts failed: dump rac help into the log for syntax analysis
+        if ($refusedCount -ge $ports.Count) {
+            $lastError = "administration server (RAS) is not listening on ports $($ports -join '/'): '$lastError'"
+        }
+
+        # all plans failed: dump rac help into the log for syntax analysis
         try {
             $helpOut = Join-Path $env:TEMP ("rac-help-{0}.txt" -f [guid]::NewGuid().ToString('N'))
             $helpErr = Join-Path $env:TEMP ("rac-herr-{0}.txt" -f [guid]::NewGuid().ToString('N'))
@@ -203,12 +226,17 @@ function Get-ClusterFacts {
 
         return @{ Ok = $false; Records = @(); Error = $lastError }
     }
+
     # --- cluster list -----------------------------------------------------------
     $clusterList = Invoke-Rac -Commands @('cluster', 'list')
     if (-not $clusterList.Ok -or $clusterList.Records.Count -eq 0) {
         if ($clusterList.Error -ne '') {
-            $errors.Add("rac cluster list: $($clusterList.Error)")
-            Write-StackLog -Level 'ERROR' -Message "cluster: cluster list failed: $($clusterList.Error)"
+            $hint = ''
+            if ($clusterList.Error -match 'RAS|отверг') {
+                $hint = ' Проверьте, что запущена служба «1C:Enterprise ... Remote Server» (ras) и порт администрирования доступен.'
+            }
+            $errors.Add("rac cluster list: $($clusterList.Error).$hint")
+            Write-StackLog -Level 'ERROR' -Message "cluster: cluster list failed: $($clusterList.Error)$hint"
         }
         else {
             Write-StackLog -Level 'ERROR' -Message 'cluster: cluster list returned no clusters'
