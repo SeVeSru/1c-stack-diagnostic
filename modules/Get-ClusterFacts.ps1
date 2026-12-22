@@ -54,7 +54,8 @@ function Convert-RacRecords {
             if ($current.Count -gt 0) { $records.Add($current); $current = @{} }
             continue
         }
-        if ($line -match '^\s*([^=]+?)\s*=\s*(.*)$') {
+        # 8.3 output uses 'key = value', 8.5 uses 'key : value'
+        if ($line -match '^\s*([^=:]+?)\s*[:=]\s*(.*)$') {
             $current[$Matches[1].Trim()] = $Matches[2].Trim()
         }
     }
