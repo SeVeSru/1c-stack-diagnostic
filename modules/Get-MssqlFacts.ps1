@@ -64,7 +64,6 @@ function Get-MssqlFacts {
         '-W',                       # trim trailing spaces
         '-h', '-1',                 # no header line
         '-s', $script:MssqlFactsDelimiter,
-        '-y', '4096',               # do not truncate long values
         '-t', "$TimeoutSec",
         '-o', $outFile,
         '-u'                        # UTF-16 output file (locale-safe)

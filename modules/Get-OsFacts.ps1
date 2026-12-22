@@ -59,11 +59,26 @@ function Get-OsFacts {
     }
 
     # --- Page file -----------------------------------------------------------
+    # Win32_PageFileUsage is empty when the page file is system-managed or off;
+    # resolve via Win32_ComputerSystem to avoid a false positive
     try {
         $pf = Get-CimInstance -ClassName Win32_PageFileUsage -ErrorAction Stop
         $pfMb = 0
         foreach ($p in $pf) { $pfMb += [int]$p.AllocatedBaseSize }
-        Add-Fact 'memory' 'pagefile_size_mb' $pfMb
+
+        $autoManaged = $false
+        try {
+            $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+            $autoManaged = [bool]$cs.AutomaticManagedPagefile
+        }
+        catch {}
+
+        Add-Fact 'memory' 'pagefile_size_mb' $(if ($pfMb -gt 0) { $pfMb } else { -1 })
+        Add-Fact 'memory' 'pagefile_automatic' $(if ($autoManaged) { 1 } else { 0 })
+
+        $state = 'insufficient'
+        if ($autoManaged -or $pfMb -ge 2048) { $state = 'ok' }
+        Add-Fact 'memory' 'pagefile_state' $state
     }
     catch {
         $errors.Add("Pagefile: $($_.Exception.Message)")
@@ -125,18 +140,24 @@ function Get-OsFacts {
         $errors.Add("Services: $($_.Exception.Message)")
     }
 
-    # --- Defender exclusions (best effort, requires admin) --------------------
-    try {
-        $pref = Get-MpPreference -ErrorAction Stop
-        $cnt = 0
-        if ($pref.ExclusionPath)    { $cnt += @($pref.ExclusionPath).Count }
-        if ($pref.ExclusionProcess) { $cnt += @($pref.ExclusionProcess).Count }
-        Add-Fact 'antivirus' 'defender_known'      1
-        Add-Fact 'antivirus' 'defender_exclusions' $cnt
-    }
-    catch {
+    # --- Defender exclusions (best effort; module may be absent on servers) ---
+    if (-not (Get-Command Get-MpPreference -ErrorAction SilentlyContinue)) {
+        # No Defender module: third-party antivirus or feature not installed
         Add-Fact 'antivirus' 'defender_known' 0
-        $errors.Add("Defender: $($_.Exception.Message)")
+    }
+    else {
+        try {
+            $pref = Get-MpPreference -ErrorAction Stop
+            $cnt = 0
+            if ($pref.ExclusionPath)    { $cnt += @($pref.ExclusionPath).Count }
+            if ($pref.ExclusionProcess) { $cnt += @($pref.ExclusionProcess).Count }
+            Add-Fact 'antivirus' 'defender_known'      1
+            Add-Fact 'antivirus' 'defender_exclusions' $cnt
+        }
+        catch {
+            Add-Fact 'antivirus' 'defender_known' 0
+            $errors.Add("Defender: $($_.Exception.Message)")
+        }
     }
 
     return @{ Zone = $zone; Facts = $facts; Errors = $errors }

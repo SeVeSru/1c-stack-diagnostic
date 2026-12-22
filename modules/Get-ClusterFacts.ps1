@@ -100,9 +100,11 @@ function Get-ClusterFacts {
         return @{ Zone = $zone; Facts = $facts; Errors = $errors }
     }
 
-    # Platform version from the installation folder name (e.g. 8.3.27.1588)
-    $platDir = Split-Path $rac -Parent | Split-Path -Leaf
-    Add-Fact 'meta' 'platform_version' $platDir
+    # Platform version from the installation folder name (e.g. 8.3.27.1588);
+    # step up when rac.exe sits inside a 'bin' subfolder
+    $platDir = Split-Path $rac -Parent
+    if ((Split-Path $platDir -Leaf) -ieq 'bin') { $platDir = Split-Path $platDir -Parent }
+    Add-Fact 'meta' 'platform_version' (Split-Path $platDir -Leaf)
 
     # --- generic rac runner ---------------------------------------------------
     function Invoke-Rac {
@@ -130,9 +132,9 @@ function Get-ClusterFacts {
         }
     }
 
-    $base = @('--host', $ClusterHost, '--port', "$ClusterPort")
-    if ($AgentUser   -ne '') { $base += @('--user',         $AgentUser,   '--password', $AgentPassword) }
-    if ($ClusterUser -ne '') { $base += @('--cluster-user', $ClusterUser, '--cluster-pwd', $ClusterPassword) }
+    $base = @("--host=$ClusterHost", "--port=$ClusterPort")
+    if ($AgentUser   -ne '') { $base += @("--user=$AgentUser",         "--password=$AgentPassword") }
+    if ($ClusterUser -ne '') { $base += @("--cluster-user=$ClusterUser", "--cluster-pwd=$ClusterPassword") }
 
     # --- cluster list -----------------------------------------------------------
     $clusterList = Invoke-Rac (@('cluster', 'list') + $base)
@@ -151,18 +153,18 @@ function Get-ClusterFacts {
     Add-Fact 'meta' 'cluster_found' 1
 
     # --- cluster info -----------------------------------------------------------
-    $clusterInfo = Invoke-Rac (@('cluster', 'info', '--cluster', $clusterId) + $base)
+    $clusterInfo = Invoke-Rac (@('cluster', 'info', "--cluster=$clusterId") + $base)
     if ($clusterInfo.Ok -and $clusterInfo.Records.Count -gt 0) {
         $name = $clusterInfo.Records[0]['name']
         if ($name) { Add-Fact 'cluster' 'cluster_name' $name }
     }
 
     # --- infobases --------------------------------------------------------------
-    $infobases = Invoke-Rac (@('infobase', 'list', '--cluster', $clusterId) + $base)
+    $infobases = Invoke-Rac (@('infobase', 'list', "--cluster=$clusterId") + $base)
     Add-Fact 'cluster' 'infobases_count' $infobases.Records.Count
 
     # --- working processes (rphost) ---------------------------------------------
-    $processes = Invoke-Rac (@('process', 'list', '--cluster', $clusterId) + $base)
+    $processes = Invoke-Rac (@('process', 'list', "--cluster=$clusterId") + $base)
     Add-Fact 'processes' 'process_count' $processes.Records.Count
 
     if ($processes.Records.Count -gt 0) {
@@ -193,7 +195,7 @@ function Get-ClusterFacts {
     }
 
     # --- sessions ----------------------------------------------------------------
-    $sessions = Invoke-Rac (@('session', 'list', '--cluster', $clusterId) + $base)
+    $sessions = Invoke-Rac (@('session', 'list', "--cluster=$clusterId") + $base)
     Add-Fact 'sessions' 'sessions_total' $sessions.Records.Count
 
     # --- scheduled jobs errors (best effort, first 20 infobases) -----------------
@@ -202,7 +204,7 @@ function Get-ClusterFacts {
     foreach ($ib in ($infobases.Records | Select-Object -First 20)) {
         $ibId = $ib['infobase']
         if ([string]::IsNullOrEmpty($ibId)) { continue }
-        $jobs = Invoke-Rac (@('scheduled-jobs', 'list', '--cluster', $clusterId, '--infobase', $ibId) + $base)
+        $jobs = Invoke-Rac (@('scheduled-jobs', 'list', "--cluster=$clusterId", "--infobase=$ibId") + $base)
         if (-not $jobs.Ok) { continue }
         $jobScanned++
         foreach ($rec in $jobs.Records) {
