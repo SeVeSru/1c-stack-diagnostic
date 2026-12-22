@@ -107,8 +107,15 @@ function Start-ClusterRas {
             Write-StackLog -Level 'DEBUG' -Message "cluster: starting ras: $($argSet -join ' ')"
             $rasOut = Join-Path $env:TEMP ("ras-start-out-{0}.txt" -f [guid]::NewGuid().ToString('N'))
             $rasErr = Join-Path $env:TEMP ("ras-start-err-{0}.txt" -f [guid]::NewGuid().ToString('N'))
-            $proc = Start-Process -FilePath $RasPath -ArgumentList $argSet -WindowStyle Hidden -PassThru `
-                -RedirectStandardOutput $rasOut -RedirectStandardError $rasErr
+            try {
+                $proc = Start-Process -FilePath $RasPath -ArgumentList $argSet -WindowStyle Hidden -PassThru `
+                    -RedirectStandardOutput $rasOut -RedirectStandardError $rasErr
+            }
+            catch {
+                Write-StackLog -Level 'WARN' -Message "cluster: failed to launch ras: $($_.Exception.Message)"
+                Remove-Item $rasOut, $rasErr -Force -ErrorAction SilentlyContinue
+                continue
+            }
             Start-Sleep -Seconds 2
             if ($proc.HasExited) {
                 $rasErrText = (Read-AutoEncoding -Path $rasErr).Trim()
