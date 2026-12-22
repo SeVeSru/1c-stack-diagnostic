@@ -1,0 +1,112 @@
+﻿# ============================================================================
+# Get-MssqlFacts.ps1 - runs sql/server-facts.sql through sqlcmd and parses the
+# result into facts. Read-only: requires VIEW SERVER STATE (and msdb read for
+# the backup sections).
+# Returns a hashtable: { Zone, Facts, Errors }
+# ============================================================================
+
+$script:MssqlFactsDelimiter = '~'
+
+function Find-SqlCmd {
+    $cmd = Get-Command sqlcmd -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+
+    $candidates = @(
+        "C:\Program Files\Microsoft SQL Server\*\Tools\Binn\sqlcmd.exe",
+        "C:\Program Files (x86)\Microsoft SQL Server\*\Tools\Binn\sqlcmd.exe",
+        "C:\Program Files\Microsoft SQL Server\*\Tools\Binn\ManagementStudio\sqlcmd.exe"
+    )
+    foreach ($pattern in $candidates) {
+        $hit = Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+        if ($hit) { return $hit.FullName }
+    }
+    return $null
+}
+
+function Get-MssqlFacts {
+    [CmdletBinding()]
+    param(
+        [string]$Server    = 'localhost',
+        [string]$Instance  = '',
+        [int]$Port         = 0,
+        [string]$SqlUser   = '',
+        [string]$SqlPassword = '',
+        [string]$ScriptPath,
+        [int]$TimeoutSec   = 120,
+        [switch]$Skip
+    )
+
+    $zone   = 'mssql'
+    $facts  = New-Object System.Collections.Generic.List[object]
+    $errors = New-Object System.Collections.Generic.List[string]
+
+    if ($Skip) {
+        return @{ Zone = $zone; Facts = $facts; Errors = $errors }
+    }
+
+    $sqlcmd = Find-SqlCmd
+    if (-not $sqlcmd) {
+        $errors.Add("sqlcmd not found: install SQL Server command line utilities or specify PATH")
+        return @{ Zone = $zone; Facts = $facts; Errors = $errors }
+    }
+
+    # Connection target: "host,port" wins, then "host\instance", then "host"
+    $target = $Server
+    if ($Port -gt 0)              { $target = "$Server,$Port" }
+    elseif ($Instance -ne '')     { $target = "$Server\$Instance" }
+
+    $outFile = Join-Path $env:TEMP ("mssql-facts-{0}.txt" -f $PID)
+
+    $sqlArgs = @(
+        '-S', $target,
+        '-i', $ScriptPath,
+        '-W',                       # trim trailing spaces
+        '-h', '-1',                 # no header line
+        '-s', $script:MssqlFactsDelimiter,
+        '-y', '4096',               # do not truncate long values
+        '-t', "$TimeoutSec",
+        '-o', $outFile,
+        '-u'                        # UTF-16 output file (locale-safe)
+    )
+    if ($SqlUser -ne '') { $args += @('-U', $SqlUser, '-P', $SqlPassword) }
+    else                 { $args += @('-E') }
+
+    try {
+        $output = & $sqlcmd @sqlArgs 2>&1
+        $exit = $LASTEXITCODE
+        if ($exit -ne 0) {
+            $msg = ($output | Out-String).Trim()
+            if ($msg.Length -gt 400) { $msg = $msg.Substring(0, 400) }
+            $errors.Add("sqlcmd exited with code $exit (target: $target): $msg")
+            return @{ Zone = $zone; Facts = $facts; Errors = $errors }
+        }
+
+        $lines = Get-Content -Path $outFile -Encoding Unicode -ErrorAction Stop
+        $splitter = [regex]::Escape($script:MssqlFactsDelimiter)
+
+        foreach ($line in $lines) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $p = $line -split $splitter
+            if ($p.Count -lt 3) { continue }
+            $section = $p[0].Trim()
+            $key     = $p[1].Trim()
+            $value   = $p[2].Trim()
+            if ($key -eq '' ) { continue }
+            $facts.Add([pscustomobject]@{
+                zone    = $zone
+                section = $section
+                key     = $key
+                value   = $value
+            })
+        }
+    }
+    catch {
+        $errors.Add("MSSQL collection: $($_.Exception.Message)")
+    }
+    finally {
+        if (Test-Path $outFile) { Remove-Item $outFile -Force -ErrorAction SilentlyContinue }
+    }
+
+    return @{ Zone = $zone; Facts = $facts; Errors = $errors }
+}

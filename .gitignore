@@ -1,0 +1,7 @@
+# Snapshot outputs
+run/
+
+# Temporary files
+*.tmp
+*.log
+Thumbs.db
