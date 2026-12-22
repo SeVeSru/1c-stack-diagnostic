@@ -2,6 +2,7 @@
 # Get-MssqlFacts.ps1 - runs sql/server-facts.sql through sqlcmd and parses the
 # result into facts. Read-only: requires VIEW SERVER STATE (and msdb read for
 # the backup sections).
+# Optionally runs sql/deep-facts.sql against one selected database (-d).
 # Returns a hashtable: { Zone, Facts, Errors }
 # ============================================================================
 
@@ -33,6 +34,8 @@ function Get-MssqlFacts {
         [string]$SqlUser   = '',
         [string]$SqlPassword = '',
         [string]$ScriptPath,
+        [string]$DeepScriptPath = '',
+        [string]$Database       = '',
         [int]$TimeoutSec   = 120,
         [switch]$Skip
     )
@@ -60,7 +63,7 @@ function Get-MssqlFacts {
     elseif ($Instance -ne '') { $target = "$Server\$Instance" }
 
     $authTag = $(if ($SqlUser -ne '') { "sql:$SqlUser" } else { 'windows' })
-    Write-StackLog -Level 'INFO' -Message "mssql: target = $target; auth = $authTag"
+    Write-StackLog -Level 'INFO' -Message "mssql: target = $target; auth = $authTag; database = $(if ($Database -ne '') { $Database } else { '(none)' })"
     Write-StackLog -Level 'INFO' -Message "mssql: script = $ScriptPath"
 
     $outFile = Join-Path $env:TEMP ("mssql-facts-{0}.txt" -f $PID)
@@ -132,6 +135,66 @@ function Get-MssqlFacts {
             })
         }
         Write-StackLog -Level 'INFO' -Message "mssql: parsed $($facts.Count) facts"
+
+        # --- optional deep analysis of one selected database -------------------
+        if ($Database -ne '' -and $DeepScriptPath -ne '' -and (Test-Path $DeepScriptPath)) {
+            Write-StackLog -Level 'INFO' -Message "mssql: deep analysis of database '$Database'"
+            $deepOut = Join-Path $env:TEMP ("mssql-deep-{0}.txt" -f $PID)
+            $deepArgs = @(
+                '-S', $target,
+                '-d', $Database,
+                '-i', $DeepScriptPath,
+                '-W', '-h', '-1',
+                '-s', $script:MssqlFactsDelimiter,
+                '-t', "$TimeoutSec",
+                '-o', $deepOut,
+                '-u'
+            )
+            if ($SqlUser -ne '') { $deepArgs += @('-U', $SqlUser, '-P', $SqlPassword) }
+            else                 { $deepArgs += @('-E') }
+
+            try {
+                $deepRaw = & $sqlcmd @deepArgs 2>&1
+                $deepExit = $LASTEXITCODE
+                Write-StackLog -Level 'INFO' -Message "mssql: deep sqlcmd exit code = $deepExit"
+                if ($deepExit -ne 0) {
+                    $deepErr = ($deepRaw | Out-String).Trim()
+                    if ($deepErr.Length -gt 300) { $deepErr = $deepErr.Substring(0, 300) }
+                    Write-StackLog -Level 'WARN' -Message "mssql: deep analysis failed: $deepErr"
+                    $errors.Add("deep analysis of '$Database' failed: $deepErr")
+                }
+                else {
+                    $deepText = ''
+                    try {
+                        if (Test-Path $deepOut) {
+                            $deepText = Get-Content -Path $deepOut -Encoding Unicode -Raw -ErrorAction Stop
+                        }
+                    }
+                    catch {}
+                    Write-StackLogBlock -Level 'DEBUG' -Title 'mssql: raw deep output' -Text $deepText
+                    foreach ($line in ($deepText -split "`r?`n")) {
+                        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+                        $p = $line -split $splitter
+                        if ($p.Count -lt 3) { continue }
+                        if ($p[1].Trim() -eq '') { continue }
+                        $facts.Add([pscustomobject]@{
+                            zone    = $zone
+                            section = 'deep'
+                            key     = $p[1].Trim()
+                            value   = $p[2].Trim()
+                        })
+                    }
+                    Write-StackLog -Level 'INFO' -Message "mssql: deep facts added, total now $($facts.Count)"
+                }
+            }
+            catch {
+                $errors.Add("MSSQL deep collection: $($_.Exception.Message)")
+                Write-StackLog -Level 'ERROR' -Message "mssql: deep exception: $($_.Exception.Message)"
+            }
+            finally {
+                if (Test-Path $deepOut) { Remove-Item $deepOut -Force -ErrorAction SilentlyContinue }
+            }
+        }
     }
     catch {
         $errors.Add("MSSQL collection: $($_.Exception.Message)")

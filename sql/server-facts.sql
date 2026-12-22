@@ -18,7 +18,7 @@ GO
 BEGIN TRY
     INSERT #snap VALUES
         ('server', 'sql_version',  CAST(SERVERPROPERTY('ProductVersion') AS NVARCHAR(120))),
-        ('server', 'sql_edition',  CAST(SERVERPROPERTY('EditionName')      AS NVARCHAR(120))),
+        ('server', 'sql_edition',  CAST(COALESCE(CAST(SERVERPROPERTY('EditionName') AS NVARCHAR(120)), CAST(SERVERPROPERTY('Edition') AS NVARCHAR(120))) AS NVARCHAR(120))),
         ('server', 'sql_patch',    CAST(SERVERPROPERTY('ProductLevel')     AS NVARCHAR(60)));
 
     INSERT #snap

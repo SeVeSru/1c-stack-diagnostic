@@ -121,13 +121,24 @@ function Get-ClusterFacts {
 
     # --- generic rac runner ---------------------------------------------------
     function Invoke-RacProcess {
-        param([string[]]$RacArgs, [string]$StdOut, [string]$StdErr)
+        param([string[]]$RacArgs, [string]$StdOut, [string]$StdErr, [int]$TimeoutSec = 45)
         # run through cmd with UTF-8 codepage so rac output is readable
         $argString = ($RacArgs | ForEach-Object {
             if ($_ -match '\s') { '"' + $_ + '"' } else { $_ }
         }) -join ' '
         $cmdLine = '/d /c chcp 65001 >nul 2>&1 & "' + $rac + '" ' + $argString + ' > "' + $StdOut + '" 2> "' + $StdErr + '"'
-        $proc = Start-Process -FilePath $env:ComSpec -ArgumentList $cmdLine -WindowStyle Hidden -Wait -PassThru
+        $proc = Start-Process -FilePath $env:ComSpec -ArgumentList $cmdLine -WindowStyle Hidden -PassThru
+        if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
+            # rac hung (waiting for input or a dead agent) - kill the whole tree
+            Write-StackLog -Level 'WARN' -Message "cluster: process timed out after ${TimeoutSec}s and was killed"
+            try {
+                [void](Start-Process -FilePath $env:ComSpec -ArgumentList "/c taskkill /PID $($proc.Id) /T /F" -WindowStyle Hidden -Wait)
+            }
+            catch {
+                try { $proc.Kill() } catch {}
+            }
+            return -1
+        }
         return $proc.ExitCode
     }
 
@@ -171,7 +182,7 @@ function Get-ClusterFacts {
             $stdOut = Join-Path $env:TEMP ("rac-out-{0}.txt" -f [guid]::NewGuid().ToString('N'))
             $stdErr = Join-Path $env:TEMP ("rac-err-{0}.txt" -f [guid]::NewGuid().ToString('N'))
             try {
-                $exit = Invoke-RacProcess -RacArgs $plan -StdOut $stdOut -StdErr $stdErr
+                $exit = Invoke-RacProcess -RacArgs $plan -StdOut $stdOut -StdErr $stdErr -TimeoutSec 30
                 $text = Read-AutoEncoding -Path $stdOut
                 Write-StackLog -Level 'DEBUG' -Message "cluster: exit code = $exit"
 
@@ -184,6 +195,7 @@ function Get-ClusterFacts {
 
                 $errText = (Read-AutoEncoding -Path $stdErr).Trim()
                 if ($errText -eq '') { $errText = $text.Trim() }
+                if ($errText -eq '' -and $exit -eq -1) { $errText = 'rac process timed out and was killed' }
                 Write-StackLogBlock -Level 'WARN' -Title "cluster: error output of [$cmdLine]" -Text $errText
                 if ($errText.Length -gt 300) { $errText = $errText.Substring(0, 300) }
                 $lastError = $errText
@@ -214,7 +226,7 @@ function Get-ClusterFacts {
         try {
             $helpOut = Join-Path $env:TEMP ("rac-help-{0}.txt" -f [guid]::NewGuid().ToString('N'))
             $helpErr = Join-Path $env:TEMP ("rac-herr-{0}.txt" -f [guid]::NewGuid().ToString('N'))
-            [void](Invoke-RacProcess -RacArgs @('help') -StdOut $helpOut -StdErr $helpErr)
+            [void](Invoke-RacProcess -RacArgs @('help') -StdOut $helpOut -StdErr $helpErr -TimeoutSec 20)
             $helpText = (Read-AutoEncoding -Path $helpOut).Trim()
             if ($helpText -eq '') { $helpText = (Read-AutoEncoding -Path $helpErr).Trim() }
             Write-StackLogBlock -Level 'ERROR' -Title 'cluster: rac help output (syntax reference)' -Text $helpText -MaxLines 200
