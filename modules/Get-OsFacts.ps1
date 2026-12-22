@@ -24,6 +24,7 @@ function Get-OsFacts {
     }
 
     if ($Skip) {
+        Write-StackLog -Level 'INFO' -Message 'windows: skipped by user'
         return @{ Zone = $zone; Facts = $facts; Errors = $errors }
     }
 
@@ -40,6 +41,7 @@ function Get-OsFacts {
     }
     catch {
         $errors.Add("OS: $($_.Exception.Message)")
+        Write-StackLog -Level 'ERROR' -Message "windows: OS section: $($_.Exception.Message)"
     }
 
     # --- CPU -----------------------------------------------------------------
@@ -56,6 +58,7 @@ function Get-OsFacts {
     }
     catch {
         $errors.Add("CPU: $($_.Exception.Message)")
+        Write-StackLog -Level 'ERROR' -Message "windows: CPU section: $($_.Exception.Message)"
     }
 
     # --- Page file -----------------------------------------------------------
@@ -82,6 +85,7 @@ function Get-OsFacts {
     }
     catch {
         $errors.Add("Pagefile: $($_.Exception.Message)")
+        Write-StackLog -Level 'ERROR' -Message "windows: pagefile section: $($_.Exception.Message)"
     }
 
     # --- Power plan (GUID is locale-independent) ------------------------------
@@ -100,6 +104,7 @@ function Get-OsFacts {
     }
     catch {
         $errors.Add("Power plan: $($_.Exception.Message)")
+        Write-StackLog -Level 'ERROR' -Message "windows: power plan section: $($_.Exception.Message)"
     }
 
     # --- Volumes: block size and free space -----------------------------------
@@ -121,6 +126,7 @@ function Get-OsFacts {
     }
     catch {
         $errors.Add("Volumes: $($_.Exception.Message)")
+        Write-StackLog -Level 'ERROR' -Message "windows: volumes section: $($_.Exception.Message)"
         Add-Fact 'disks' 'volume_block_min_bytes' -1
         Add-Fact 'disks' 'volume_free_pct_min' -1
     }
@@ -138,6 +144,7 @@ function Get-OsFacts {
     }
     catch {
         $errors.Add("Services: $($_.Exception.Message)")
+        Write-StackLog -Level 'ERROR' -Message "windows: services section: $($_.Exception.Message)"
     }
 
     # --- Defender exclusions (best effort; module may be absent on servers) ---
@@ -157,8 +164,10 @@ function Get-OsFacts {
         catch {
             Add-Fact 'antivirus' 'defender_known' 0
             $errors.Add("Defender: $($_.Exception.Message)")
+            Write-StackLog -Level 'ERROR' -Message "windows: defender section: $($_.Exception.Message)"
         }
     }
 
+    Write-StackLog -Level 'INFO' -Message "windows: collected $($facts.Count) facts, $($errors.Count) errors"
     return @{ Zone = $zone; Facts = $facts; Errors = $errors }
 }

@@ -2,7 +2,7 @@
 # Get-StackSnapshot.ps1 - orchestrator of the 1C stack diagnostic.
 # Collects read-only facts from Windows, the 1C cluster (rac.exe) and
 # MS SQL Server (sqlcmd), evaluates them against norms/norms.json and
-# writes a JSON snapshot + optional HTML report.
+# writes a JSON snapshot + optional HTML report + run log.
 #
 # No server settings are changed and no application data is read.
 # ============================================================================
@@ -40,6 +40,7 @@ $scriptRoot = $PSScriptRoot
 if ($OutDir -eq '')    { $OutDir    = Join-Path $scriptRoot 'run' }
 if ($RulesPath -eq '') { $RulesPath = Join-Path $scriptRoot 'norms\norms.json' }
 
+. (Join-Path $scriptRoot 'modules\Write-StackLog.ps1')
 . (Join-Path $scriptRoot 'modules\Get-OsFacts.ps1')
 . (Join-Path $scriptRoot 'modules\Get-MssqlFacts.ps1')
 . (Join-Path $scriptRoot 'modules\Get-ClusterFacts.ps1')
@@ -49,8 +50,16 @@ if ($RulesPath -eq '') { $RulesPath = Join-Path $scriptRoot 'norms\norms.json' }
 if (-not (Test-Path $RulesPath)) { throw "Rules catalogue not found: $RulesPath" }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-Write-Host '=== Диагностика стека 1С:Предприятие (режим только чтения) ===' -ForegroundColor Cyan
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$logFile = Join-Path $OutDir (Join-Path 'logs' ("stack-diag-{0}.log" -f $stamp))
+Initialize-StackLog -Path $logFile
+
+Write-Host '=== Диагностика стека 1С:Предприятие (режим только чтения) ===' -ForegroundColor Cyan
+
+Write-StackLog -Level 'INFO' -Message "node = $env:COMPUTERNAME; tool root = $scriptRoot"
+Write-StackLog -Level 'INFO' -Message "rules = $RulesPath"
+Write-StackLog -Level 'INFO' -Message ("params: mssql host = {0}; instance = {1}; port = {2}; cluster host = {3}:{4}; rac = {5} (passwords are not logged)" -f `
+    $MssqlHost, $MssqlInstance, $MssqlPort, $ClusterHost, $ClusterPort, $(if ($RacPath -ne '') { $RacPath } else { 'auto' }))
 
 # --- discovery ------------------------------------------------------------------
 if (-not $SkipMssql -and $MssqlInstance -eq '' -and $MssqlPort -eq 0) {
@@ -60,11 +69,16 @@ if (-not $SkipMssql -and $MssqlInstance -eq '' -and $MssqlPort -eq 0) {
     if ($svc) {
         if ($svc.Name -eq 'MSSQLSERVER') {
             Write-Host "Обнаружен локальный экземпляр по умолчанию (MSSQLSERVER)."
+            Write-StackLog -Level 'INFO' -Message 'discovery: local default instance MSSQLSERVER'
         }
         else {
             $MssqlInstance = $svc.Name.Substring(6)   # strip 'MSSQL$'
             Write-Host "Обнаружен именованный экземпляр: $MssqlInstance"
+            Write-StackLog -Level 'INFO' -Message "discovery: named instance $MssqlInstance"
         }
+    }
+    else {
+        Write-StackLog -Level 'WARN' -Message 'discovery: no running SQL Server service found on this node'
     }
 }
 
@@ -94,17 +108,27 @@ foreach ($f in $cluster.Facts)  { $allFacts.Add($f) }
 foreach ($e in $cluster.Errors) { $allErrors.Add("cluster: $e") }
 Write-Host ("      показателей: {0}" -f $cluster.Facts.Count)
 
+Write-StackLog -Level 'INFO' -Message ("collected: windows = {0}, mssql = {1}, cluster = {2}, total = {3}" -f `
+    $os.Facts.Count, $mssql.Facts.Count, $cluster.Facts.Count, $allFacts.Count)
+
 # --- evaluation ---------------------------------------------------------------------
 Write-Host 'Оценка по нормам...' -ForegroundColor Cyan
 $evaluation = Invoke-NormsEvaluation -Facts $allFacts -RulesPath $RulesPath
 
 if ($null -ne $evaluation.Index) {
     Write-Host ("Индекс конфигурации: {0} / 100" -f $evaluation.Index) -ForegroundColor Yellow
+    Write-StackLog -Level 'INFO' -Message "evaluation: index = $($evaluation.Index)"
 }
 $topFindings = @($evaluation.Findings | Where-Object { $_.severity -in 'critical', 'warning' })
 Write-Host ("Критичных: {0}, отклонений: {1}" -f `
     @($evaluation.Findings | Where-Object severity -eq 'critical').Count,
     @($evaluation.Findings | Where-Object severity -eq 'warning').Count)
+
+foreach ($f in $evaluation.Findings) {
+    if ($f.severity -in 'critical', 'warning') {
+        Write-StackLog -Level 'WARN' -Message ("finding: [{0}] {1}: actual = {2}; norm = {3}" -f $f.severity, $f.title, $f.actual, $f.norm)
+    }
+}
 
 if ($topFindings.Count -gt 0) {
     Write-Host ''
@@ -126,6 +150,7 @@ $meta = [pscustomobject]@{
     timestamp_local = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
     node            = $env:COMPUTERNAME
     read_only       = $true
+    log_file        = $logFile
     params = [pscustomobject]@{
         mssql        = "$MssqlHost$(if ($MssqlPort -gt 0) { ",$MssqlPort" } elseif ($MssqlInstance) { "\$MssqlInstance" })"
         cluster_host = $ClusterHost
@@ -149,14 +174,22 @@ $enc = New-Object System.Text.UTF8Encoding($true)
 [System.IO.File]::WriteAllText($jsonFile, $jsonText, $enc)
 Write-Host ''
 Write-Host "Снимок (JSON):   $jsonFile" -ForegroundColor Green
+Write-StackLog -Level 'INFO' -Message "snapshot written: $jsonFile"
 
 if (-not $NoHtml) {
     New-StackReport -Meta $meta -Facts $allFacts -Evaluation $evaluation -OutFile $htmlFile
     Write-Host "Отчёт (HTML):    $htmlFile" -ForegroundColor Green
+    Write-StackLog -Level 'INFO' -Message "report written: $htmlFile"
     # Open the report in the default browser
     Start-Process $htmlFile | Out-Null
 }
 
-foreach ($e in $allErrors) {
-    Write-Host "Внимание: $e" -ForegroundColor DarkYellow
+if ($allErrors.Count -gt 0) {
+    foreach ($e in $allErrors) {
+        Write-Host "Внимание: $e" -ForegroundColor DarkYellow
+        Write-StackLog -Level 'ERROR' -Message "collector error: $e"
+    }
 }
+
+Write-Host "Журнал:          $logFile" -ForegroundColor Green
+Write-StackLog -Level 'INFO' -Message '=== finished ==='

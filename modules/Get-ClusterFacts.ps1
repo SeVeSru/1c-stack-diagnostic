@@ -88,17 +88,22 @@ function Get-ClusterFacts {
         })
     }
 
-    Add-Fact 'meta' 'cluster_found' 0
-
     if ($Skip) {
+        Write-StackLog -Level 'INFO' -Message 'cluster: skipped by user'
+        Add-Fact 'meta' 'cluster_found' 0
         return @{ Zone = $zone; Facts = $facts; Errors = $errors }
     }
 
     $rac = Find-RacExe -ExplicitPath $RacPath
     if (-not $rac) {
         $errors.Add('rac.exe not found: server platform not installed or path specified via -RacPath')
+        Write-StackLog -Level 'ERROR' -Message 'cluster: rac.exe not found'
+        Add-Fact 'meta' 'cluster_found' 0
         return @{ Zone = $zone; Facts = $facts; Errors = $errors }
     }
+    Write-StackLog -Level 'INFO' -Message "cluster: rac = $rac"
+
+    Add-Fact 'meta' 'cluster_found' 0
 
     # Platform version from the installation folder name (e.g. 8.3.27.1588);
     # step up when rac.exe sits inside a 'bin' subfolder
@@ -106,11 +111,18 @@ function Get-ClusterFacts {
     if ((Split-Path $platDir -Leaf) -ieq 'bin') { $platDir = Split-Path $platDir -Parent }
     Add-Fact 'meta' 'platform_version' (Split-Path $platDir -Leaf)
 
+    $base = @("--host=$ClusterHost", "--port=$ClusterPort")
+    if ($AgentUser   -ne '') { $base += @("--user=$AgentUser",         "--password=$AgentPassword") }
+    if ($ClusterUser -ne '') { $base += @("--cluster-user=$ClusterUser", "--cluster-pwd=$ClusterPassword") }
+    Write-StackLog -Level 'INFO' -Message ("cluster: target = {0}:{1}; credentials = {2}" -f `
+        $ClusterHost, $ClusterPort,
+        $(if ($AgentUser -ne '' -or $ClusterUser -ne '') { 'provided' } else { 'anonymous' }))
+
     # --- generic rac runner ---------------------------------------------------
     # rac versions differ in where global connection options may appear:
     # layout A: rac <connection-opts> <commands> <object-opts>
     # layout B: rac <commands> <object-opts> <connection-opts>
-    # Both are tried until one succeeds.
+    # Both are tried until one succeeds; every attempt is logged.
     function Invoke-Rac {
         param([string[]]$Commands, [string[]]$ObjectOpts = @())
 
@@ -121,6 +133,11 @@ function Get-ClusterFacts {
         $lastError = ''
         foreach ($layout in $layouts) {
             $RacArgs = & $layout
+            $cmdLine = "rac " + ($RacArgs | ForEach-Object {
+                if ($_ -match '^--(password|cluster-pwd)=') { ($_ -split '=', 2)[0] + '=***' } else { $_ }
+            }) -join ' '
+            Write-StackLog -Level 'DEBUG' -Message "cluster: run [$cmdLine]"
+
             $stdOut = Join-Path $env:TEMP ("rac-out-{0}.txt" -f [guid]::NewGuid().ToString('N'))
             $stdErr = Join-Path $env:TEMP ("rac-err-{0}.txt" -f [guid]::NewGuid().ToString('N'))
             try {
@@ -128,16 +145,24 @@ function Get-ClusterFacts {
                     -RedirectStandardOutput $stdOut -RedirectStandardError $stdErr `
                     -NoNewWindow -Wait -PassThru
                 $text = Read-AutoEncoding -Path $stdOut
+                Write-StackLog -Level 'DEBUG' -Message "cluster: exit code = $($proc.ExitCode)"
+
                 if ($proc.ExitCode -eq 0) {
-                    return @{ Ok = $true; Records = (Convert-RacRecords -Text $text); Error = '' }
+                    $records = Convert-RacRecords -Text $text
+                    Write-StackLogBlock -Level 'DEBUG' -Title "cluster: raw output of [$cmdLine]" -Text $text
+                    Write-StackLog -Level 'INFO' -Message "cluster: [$cmdLine] -> $($records.Count) records"
+                    return @{ Ok = $true; Records = $records; Error = '' }
                 }
+
                 $errText = (Read-AutoEncoding -Path $stdErr).Trim()
                 if ($errText -eq '') { $errText = $text.Trim() }
+                Write-StackLogBlock -Level 'WARN' -Title "cluster: error output of [$cmdLine]" -Text $errText
                 if ($errText.Length -gt 300) { $errText = $errText.Substring(0, 300) }
                 $lastError = $errText
             }
             catch {
                 $lastError = $_.Exception.Message
+                Write-StackLog -Level 'ERROR' -Message "cluster: exception on [$cmdLine]: $lastError"
             }
             finally {
                 Remove-Item $stdOut, $stdErr -Force -ErrorAction SilentlyContinue
@@ -146,15 +171,15 @@ function Get-ClusterFacts {
         return @{ Ok = $false; Records = @(); Error = $lastError }
     }
 
-    $base = @("--host=$ClusterHost", "--port=$ClusterPort")
-    if ($AgentUser   -ne '') { $base += @("--user=$AgentUser",         "--password=$AgentPassword") }
-    if ($ClusterUser -ne '') { $base += @("--cluster-user=$ClusterUser", "--cluster-pwd=$ClusterPassword") }
-
     # --- cluster list -----------------------------------------------------------
     $clusterList = Invoke-Rac -Commands @('cluster', 'list')
     if (-not $clusterList.Ok -or $clusterList.Records.Count -eq 0) {
         if ($clusterList.Error -ne '') {
             $errors.Add("rac cluster list: $($clusterList.Error)")
+            Write-StackLog -Level 'ERROR' -Message "cluster: cluster list failed: $($clusterList.Error)"
+        }
+        else {
+            Write-StackLog -Level 'ERROR' -Message 'cluster: cluster list returned no clusters'
         }
         return @{ Zone = $zone; Facts = $facts; Errors = $errors }
     }
@@ -162,8 +187,10 @@ function Get-ClusterFacts {
     $clusterId = $clusterList.Records[0]['cluster']
     if ([string]::IsNullOrEmpty($clusterId)) {
         $errors.Add('rac returned an empty cluster list')
+        Write-StackLog -Level 'ERROR' -Message 'cluster: no cluster id in records'
         return @{ Zone = $zone; Facts = $facts; Errors = $errors }
     }
+    Write-StackLog -Level 'INFO' -Message "cluster: cluster id = $clusterId"
     Add-Fact 'meta' 'cluster_found' 1
 
     # --- cluster info -----------------------------------------------------------
@@ -190,6 +217,9 @@ function Get-ClusterFacts {
                 $raw = $rec[$pair.field]
                 if ($raw -match '^\d+(\.\d+)?$') {
                     $pair.bucket.Value += ,([math]::Round([double]$raw / 1MB, 1))
+                }
+                else {
+                    Write-StackLog -Level 'WARN' -Message "cluster: process field '$($pair.field)' is not numeric: '$raw'"
                 }
             }
             $c = $rec['connections']
@@ -223,13 +253,14 @@ function Get-ClusterFacts {
         $jobScanned++
         foreach ($rec in $jobs.Records) {
             foreach ($val in $rec.Values) {
-                if ($val -match 'error|сбой|failed|failed') { $failedJobs++; break }
+                if ($val -match 'error|сбой|failed|не удалось') { $failedJobs++; break }
             }
         }
     }
     if ($jobScanned -gt 0) {
         Add-Fact 'jobs' 'scheduled_jobs_failed' $failedJobs
         Add-Fact 'jobs' 'scheduled_jobs_infobases_scanned' $jobScanned
+        Write-StackLog -Level 'INFO' -Message "cluster: scheduled jobs scanned on $jobScanned infobases, failed records = $failedJobs"
     }
 
     return @{ Zone = $zone; Facts = $facts; Errors = $errors }

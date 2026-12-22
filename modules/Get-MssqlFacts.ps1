@@ -42,19 +42,26 @@ function Get-MssqlFacts {
     $errors = New-Object System.Collections.Generic.List[string]
 
     if ($Skip) {
+        Write-StackLog -Level 'INFO' -Message 'mssql: skipped by user'
         return @{ Zone = $zone; Facts = $facts; Errors = $errors }
     }
 
     $sqlcmd = Find-SqlCmd
     if (-not $sqlcmd) {
         $errors.Add("sqlcmd not found: install SQL Server command line utilities or specify PATH")
+        Write-StackLog -Level 'ERROR' -Message 'mssql: sqlcmd utility not found'
         return @{ Zone = $zone; Facts = $facts; Errors = $errors }
     }
+    Write-StackLog -Level 'INFO' -Message "mssql: sqlcmd = $sqlcmd"
 
     # Connection target: "host,port" wins, then "host\instance", then "host"
     $target = $Server
-    if ($Port -gt 0)              { $target = "$Server,$Port" }
-    elseif ($Instance -ne '')     { $target = "$Server\$Instance" }
+    if ($Port -gt 0)          { $target = "$Server,$Port" }
+    elseif ($Instance -ne '') { $target = "$Server\$Instance" }
+
+    $authTag = $(if ($SqlUser -ne '') { "sql:$SqlUser" } else { 'windows' })
+    Write-StackLog -Level 'INFO' -Message "mssql: target = $target; auth = $authTag"
+    Write-StackLog -Level 'INFO' -Message "mssql: script = $ScriptPath"
 
     $outFile = Join-Path $env:TEMP ("mssql-facts-{0}.txt" -f $PID)
 
@@ -68,29 +75,40 @@ function Get-MssqlFacts {
         '-o', $outFile,
         '-u'                        # UTF-16 output file (locale-safe)
     )
-    if ($SqlUser -ne '') { $args += @('-U', $SqlUser, '-P', $SqlPassword) }
-    else                 { $args += @('-E') }
+    if ($SqlUser -ne '') { $sqlArgs += @('-U', $SqlUser, '-P', $SqlPassword) }
+    else                 { $sqlArgs += @('-E') }
+
+    Write-StackLog -Level 'DEBUG' -Message ("mssql: sqlcmd arguments: " + (($sqlArgs | ForEach-Object {
+        if ($_ -eq $SqlPassword -and $SqlPassword -ne '') { '***' } else { $_ }
+    }) -join ' '))
 
     try {
         $output = & $sqlcmd @sqlArgs 2>&1
         $exit = $LASTEXITCODE
-        if ($exit -ne 0) {
-            # sqlcmd writes diagnostics to the output file as well - read it
-            $detail = ''
-            try {
-                if (Test-Path $outFile) {
-                    $detail = Get-Content -Path $outFile -Encoding Unicode -Raw -ErrorAction Stop
-                }
+        Write-StackLog -Level 'INFO' -Message "mssql: sqlcmd exit code = $exit"
+
+        $rawOut = ''
+        try {
+            if (Test-Path $outFile) {
+                $rawOut = Get-Content -Path $outFile -Encoding Unicode -Raw -ErrorAction Stop
             }
-            catch {}
+        }
+        catch {}
+
+        if ($exit -ne 0) {
+            # sqlcmd writes diagnostics to the output file as well - show it
+            $detail = $rawOut
             if ([string]::IsNullOrWhiteSpace($detail)) {
                 $detail = ($output | Out-String)
             }
+            Write-StackLogBlock -Level 'ERROR' -Title 'mssql: sqlcmd raw diagnostics' -Text $detail
             $detail = (($detail -split "`r?`n") | Where-Object { $_ -match '\S' } | Select-Object -First 5) -join ' | '
             if ($detail.Length -gt 400) { $detail = $detail.Substring(0, 400) }
             $errors.Add("sqlcmd exit code $exit (target: $target): $detail")
             return @{ Zone = $zone; Facts = $facts; Errors = $errors }
         }
+
+        Write-StackLogBlock -Level 'DEBUG' -Title 'mssql: raw output' -Text $rawOut
 
         $lines = Get-Content -Path $outFile -Encoding Unicode -ErrorAction Stop
         $splitter = [regex]::Escape($script:MssqlFactsDelimiter)
@@ -98,7 +116,10 @@ function Get-MssqlFacts {
         foreach ($line in $lines) {
             if ([string]::IsNullOrWhiteSpace($line)) { continue }
             $p = $line -split $splitter
-            if ($p.Count -lt 3) { continue }
+            if ($p.Count -lt 3) {
+                Write-StackLog -Level 'WARN' -Message "mssql: unparsable line: $line"
+                continue
+            }
             $section = $p[0].Trim()
             $key     = $p[1].Trim()
             $value   = $p[2].Trim()
@@ -110,9 +131,11 @@ function Get-MssqlFacts {
                 value   = $value
             })
         }
+        Write-StackLog -Level 'INFO' -Message "mssql: parsed $($facts.Count) facts"
     }
     catch {
         $errors.Add("MSSQL collection: $($_.Exception.Message)")
+        Write-StackLog -Level 'ERROR' -Message "mssql: exception: $($_.Exception.Message)"
     }
     finally {
         if (Test-Path $outFile) { Remove-Item $outFile -Force -ErrorAction SilentlyContinue }
