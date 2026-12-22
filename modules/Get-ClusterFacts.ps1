@@ -71,7 +71,12 @@ function Test-PortFree {
         $listener.Start()
         return $true
     }
-    catch { return $false }
+    catch {
+        $se = $_.Exception.InnerException
+        $reason = $(if ($se) { $se.Message } else { $_.Exception.Message })
+        Write-StackLog -Level 'DEBUG' -Message "cluster: port $port bind test failed: $reason"
+        return $false
+    }
     finally {
         if ($listener) { try { $listener.Stop() } catch {} }
     }
@@ -95,7 +100,7 @@ function Test-TcpPortOpen {
 function Start-ClusterRas {
     param([string]$RasPath, [int]$PreferredPort)
 
-    foreach ($port in ($PreferredPort..($PreferredPort + 5))) {
+    foreach ($port in ($PreferredPort..($PreferredPort + 40))) {
         if (-not (Test-PortFree -Port $port)) {
             Write-StackLog -Level 'INFO' -Message "cluster: ras port $port is busy, trying next"
             continue
