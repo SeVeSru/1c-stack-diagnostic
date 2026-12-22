@@ -107,29 +107,43 @@ function Get-ClusterFacts {
     Add-Fact 'meta' 'platform_version' (Split-Path $platDir -Leaf)
 
     # --- generic rac runner ---------------------------------------------------
+    # rac versions differ in where global connection options may appear:
+    # layout A: rac <connection-opts> <commands> <object-opts>
+    # layout B: rac <commands> <object-opts> <connection-opts>
+    # Both are tried until one succeeds.
     function Invoke-Rac {
-        param([string[]]$RacArgs)
-        $stdOut = Join-Path $env:TEMP ("rac-out-{0}.txt" -f [guid]::NewGuid().ToString('N'))
-        $stdErr = Join-Path $env:TEMP ("rac-err-{0}.txt" -f [guid]::NewGuid().ToString('N'))
-        try {
-            $proc = Start-Process -FilePath $rac -ArgumentList $RacArgs `
-                -RedirectStandardOutput $stdOut -RedirectStandardError $stdErr `
-                -NoNewWindow -Wait -PassThru
-            $text = Read-AutoEncoding -Path $stdOut
-            if ($proc.ExitCode -ne 0) {
+        param([string[]]$Commands, [string[]]$ObjectOpts = @())
+
+        $layouts = @(
+            { $base + $Commands + $ObjectOpts },
+            { $Commands + $ObjectOpts + $base }
+        )
+        $lastError = ''
+        foreach ($layout in $layouts) {
+            $RacArgs = & $layout
+            $stdOut = Join-Path $env:TEMP ("rac-out-{0}.txt" -f [guid]::NewGuid().ToString('N'))
+            $stdErr = Join-Path $env:TEMP ("rac-err-{0}.txt" -f [guid]::NewGuid().ToString('N'))
+            try {
+                $proc = Start-Process -FilePath $rac -ArgumentList $RacArgs `
+                    -RedirectStandardOutput $stdOut -RedirectStandardError $stdErr `
+                    -NoNewWindow -Wait -PassThru
+                $text = Read-AutoEncoding -Path $stdOut
+                if ($proc.ExitCode -eq 0) {
+                    return @{ Ok = $true; Records = (Convert-RacRecords -Text $text); Error = '' }
+                }
                 $errText = (Read-AutoEncoding -Path $stdErr).Trim()
                 if ($errText -eq '') { $errText = $text.Trim() }
                 if ($errText.Length -gt 300) { $errText = $errText.Substring(0, 300) }
-                return @{ Ok = $false; Records = @(); Error = $errText }
+                $lastError = $errText
             }
-            return @{ Ok = $true; Records = (Convert-RacRecords -Text $text); Error = '' }
+            catch {
+                $lastError = $_.Exception.Message
+            }
+            finally {
+                Remove-Item $stdOut, $stdErr -Force -ErrorAction SilentlyContinue
+            }
         }
-        catch {
-            return @{ Ok = $false; Records = @(); Error = $_.Exception.Message }
-        }
-        finally {
-            Remove-Item $stdOut, $stdErr -Force -ErrorAction SilentlyContinue
-        }
+        return @{ Ok = $false; Records = @(); Error = $lastError }
     }
 
     $base = @("--host=$ClusterHost", "--port=$ClusterPort")
@@ -137,7 +151,7 @@ function Get-ClusterFacts {
     if ($ClusterUser -ne '') { $base += @("--cluster-user=$ClusterUser", "--cluster-pwd=$ClusterPassword") }
 
     # --- cluster list -----------------------------------------------------------
-    $clusterList = Invoke-Rac (@('cluster', 'list') + $base)
+    $clusterList = Invoke-Rac -Commands @('cluster', 'list')
     if (-not $clusterList.Ok -or $clusterList.Records.Count -eq 0) {
         if ($clusterList.Error -ne '') {
             $errors.Add("rac cluster list: $($clusterList.Error)")
@@ -153,18 +167,18 @@ function Get-ClusterFacts {
     Add-Fact 'meta' 'cluster_found' 1
 
     # --- cluster info -----------------------------------------------------------
-    $clusterInfo = Invoke-Rac (@('cluster', 'info', "--cluster=$clusterId") + $base)
+    $clusterInfo = Invoke-Rac -Commands @('cluster', 'info') -ObjectOpts @("--cluster=$clusterId")
     if ($clusterInfo.Ok -and $clusterInfo.Records.Count -gt 0) {
         $name = $clusterInfo.Records[0]['name']
         if ($name) { Add-Fact 'cluster' 'cluster_name' $name }
     }
 
     # --- infobases --------------------------------------------------------------
-    $infobases = Invoke-Rac (@('infobase', 'list', "--cluster=$clusterId") + $base)
+    $infobases = Invoke-Rac -Commands @('infobase', 'list') -ObjectOpts @("--cluster=$clusterId")
     Add-Fact 'cluster' 'infobases_count' $infobases.Records.Count
 
     # --- working processes (rphost) ---------------------------------------------
-    $processes = Invoke-Rac (@('process', 'list', "--cluster=$clusterId") + $base)
+    $processes = Invoke-Rac -Commands @('process', 'list') -ObjectOpts @("--cluster=$clusterId")
     Add-Fact 'processes' 'process_count' $processes.Records.Count
 
     if ($processes.Records.Count -gt 0) {
@@ -195,7 +209,7 @@ function Get-ClusterFacts {
     }
 
     # --- sessions ----------------------------------------------------------------
-    $sessions = Invoke-Rac (@('session', 'list', "--cluster=$clusterId") + $base)
+    $sessions = Invoke-Rac -Commands @('session', 'list') -ObjectOpts @("--cluster=$clusterId")
     Add-Fact 'sessions' 'sessions_total' $sessions.Records.Count
 
     # --- scheduled jobs errors (best effort, first 20 infobases) -----------------
@@ -204,7 +218,7 @@ function Get-ClusterFacts {
     foreach ($ib in ($infobases.Records | Select-Object -First 20)) {
         $ibId = $ib['infobase']
         if ([string]::IsNullOrEmpty($ibId)) { continue }
-        $jobs = Invoke-Rac (@('scheduled-jobs', 'list', "--cluster=$clusterId", "--infobase=$ibId") + $base)
+        $jobs = Invoke-Rac -Commands @('scheduled-jobs', 'list') -ObjectOpts @("--cluster=$clusterId", "--infobase=$ibId")
         if (-not $jobs.Ok) { continue }
         $jobScanned++
         foreach ($rec in $jobs.Records) {

@@ -75,9 +75,20 @@ function Get-MssqlFacts {
         $output = & $sqlcmd @sqlArgs 2>&1
         $exit = $LASTEXITCODE
         if ($exit -ne 0) {
-            $msg = ($output | Out-String).Trim()
-            if ($msg.Length -gt 400) { $msg = $msg.Substring(0, 400) }
-            $errors.Add("sqlcmd exited with code $exit (target: $target): $msg")
+            # sqlcmd writes diagnostics to the output file as well - read it
+            $detail = ''
+            try {
+                if (Test-Path $outFile) {
+                    $detail = Get-Content -Path $outFile -Encoding Unicode -Raw -ErrorAction Stop
+                }
+            }
+            catch {}
+            if ([string]::IsNullOrWhiteSpace($detail)) {
+                $detail = ($output | Out-String)
+            }
+            $detail = (($detail -split "`r?`n") | Where-Object { $_ -match '\S' } | Select-Object -First 5) -join ' | '
+            if ($detail.Length -gt 400) { $detail = $detail.Substring(0, 400) }
+            $errors.Add("sqlcmd exit code $exit (target: $target): $detail")
             return @{ Zone = $zone; Facts = $facts; Errors = $errors }
         }
 
