@@ -63,22 +63,44 @@ Write-StackLog -Level 'INFO' -Message ("params: mssql host = {0}; instance = {1}
 
 # --- discovery ------------------------------------------------------------------
 if (-not $SkipMssql -and $MssqlInstance -eq '' -and $MssqlPort -eq 0) {
-    $svc = Get-Service -ErrorAction SilentlyContinue |
-        Where-Object { $_.Status -eq 'Running' -and ($_.Name -eq 'MSSQLSERVER' -or $_.Name -like 'MSSQL$*') } |
-        Select-Object -First 1
-    if ($svc) {
-        if ($svc.Name -eq 'MSSQLSERVER') {
-            Write-Host "Обнаружен локальный экземпляр по умолчанию (MSSQLSERVER)."
-            Write-StackLog -Level 'INFO' -Message 'discovery: local default instance MSSQLSERVER'
+    $sqlServices = Get-Service -ErrorAction SilentlyContinue |
+        Where-Object { $_.Status -eq 'Running' -and ($_.Name -eq 'MSSQLSERVER' -or $_.Name -like 'MSSQL$*') }
+
+    $candidates = @()
+    foreach ($s in $sqlServices) {
+        if ($s.Name -eq 'MSSQLSERVER') {
+            $candidates += '<default>'
         }
         else {
-            $MssqlInstance = $svc.Name.Substring(6)   # strip 'MSSQL$'
-            Write-Host "Обнаружен именованный экземпляр: $MssqlInstance"
-            Write-StackLog -Level 'INFO' -Message "discovery: named instance $MssqlInstance"
+            $name = $s.Name.Substring(6)   # strip 'MSSQL$'
+            if ($name -like 'MICROSOFT##*') {
+                # system instances (WID and friends) are not 1C databases
+                Write-StackLog -Level 'INFO' -Message "discovery: skipping system instance $name"
+                continue
+            }
+            $candidates += $name
         }
     }
+
+    if ($candidates.Count -eq 1) {
+        $picked = $candidates[0]
+        if ($picked -eq '<default>') {
+            Write-Host "Обнаружен локальный экземпляр по умолчанию (MSSQLSERVER)."
+            Write-StackLog -Level 'INFO' -Message 'discovery: picked default instance MSSQLSERVER'
+        }
+        else {
+            $MssqlInstance = $picked
+            Write-Host "Обнаружен именованный экземпляр: $MssqlInstance"
+            Write-StackLog -Level 'INFO' -Message "discovery: picked named instance $MssqlInstance"
+        }
+    }
+    elseif ($candidates.Count -gt 1) {
+        $list = ($candidates -join ', ')
+        Write-Host "Обнаружено несколько экземпляров SQL Server: $list. Укажите нужный через -MssqlInstance." -ForegroundColor Yellow
+        Write-StackLog -Level 'WARN' -Message "discovery: multiple instances found ($list) - specify -MssqlInstance"
+    }
     else {
-        Write-StackLog -Level 'WARN' -Message 'discovery: no running SQL Server service found on this node'
+        Write-StackLog -Level 'WARN' -Message 'discovery: no suitable running SQL Server service found on this node'
     }
 }
 

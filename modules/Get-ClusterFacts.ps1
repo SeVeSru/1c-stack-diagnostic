@@ -123,31 +123,49 @@ function Get-ClusterFacts {
     # layout A: rac <connection-opts> <commands> <object-opts>
     # layout B: rac <commands> <object-opts> <connection-opts>
     # Both are tried until one succeeds; every attempt is logged.
+    function Invoke-RacProcess {
+        param([string[]]$RacArgs, [string]$StdOut, [string]$StdErr)
+        # run through cmd with UTF-8 codepage so rac output is readable
+        $argString = ($RacArgs | ForEach-Object {
+            if ($_ -match '\s') { '"' + $_ + '"' } else { $_ }
+        }) -join ' '
+        $cmdLine = '/d /c chcp 65001 >nul 2>&1 & "' + $rac + '" ' + $argString + ' > "' + $StdOut + '" 2> "' + $StdErr + '"'
+        $proc = Start-Process -FilePath $env:ComSpec -ArgumentList $cmdLine -WindowStyle Hidden -Wait -PassThru
+        return $proc.ExitCode
+    }
+
     function Invoke-Rac {
         param([string[]]$Commands, [string[]]$ObjectOpts = @())
 
+        # rac versions differ in the accepted syntax; try until one succeeds:
+        #   A: rac <connection-opts> <commands> <object-opts>
+        #   B: rac <commands> <object-opts> <connection-opts>
+        #   C: rac server <connection-opts> <commands> <object-opts>
+        #   D: rac <commands> <object-opts>          (local defaults)
         $layouts = @(
             { $base + $Commands + $ObjectOpts },
-            { $Commands + $ObjectOpts + $base }
+            { $Commands + $ObjectOpts + $base },
+            { @('server') + $base + $Commands + $ObjectOpts },
+            { $Commands + $ObjectOpts }
         )
         $lastError = ''
+        $attempt = 0
         foreach ($layout in $layouts) {
+            $attempt++
             $RacArgs = & $layout
             $cmdLine = "rac " + ($RacArgs | ForEach-Object {
                 if ($_ -match '^--(password|cluster-pwd)=') { ($_ -split '=', 2)[0] + '=***' } else { $_ }
             }) -join ' '
-            Write-StackLog -Level 'DEBUG' -Message "cluster: run [$cmdLine]"
+            Write-StackLog -Level 'DEBUG' -Message "cluster: try $attempt [$cmdLine]"
 
             $stdOut = Join-Path $env:TEMP ("rac-out-{0}.txt" -f [guid]::NewGuid().ToString('N'))
             $stdErr = Join-Path $env:TEMP ("rac-err-{0}.txt" -f [guid]::NewGuid().ToString('N'))
             try {
-                $proc = Start-Process -FilePath $rac -ArgumentList $RacArgs `
-                    -RedirectStandardOutput $stdOut -RedirectStandardError $stdErr `
-                    -NoNewWindow -Wait -PassThru
+                $exit = Invoke-RacProcess -RacArgs $RacArgs -StdOut $stdOut -StdErr $stdErr
                 $text = Read-AutoEncoding -Path $stdOut
-                Write-StackLog -Level 'DEBUG' -Message "cluster: exit code = $($proc.ExitCode)"
+                Write-StackLog -Level 'DEBUG' -Message "cluster: exit code = $exit"
 
-                if ($proc.ExitCode -eq 0) {
+                if ($exit -eq 0) {
                     $records = Convert-RacRecords -Text $text
                     Write-StackLogBlock -Level 'DEBUG' -Title "cluster: raw output of [$cmdLine]" -Text $text
                     Write-StackLog -Level 'INFO' -Message "cluster: [$cmdLine] -> $($records.Count) records"
@@ -168,9 +186,23 @@ function Get-ClusterFacts {
                 Remove-Item $stdOut, $stdErr -Force -ErrorAction SilentlyContinue
             }
         }
+
+        # all layouts failed: dump rac help into the log for syntax analysis
+        try {
+            $helpOut = Join-Path $env:TEMP ("rac-help-{0}.txt" -f [guid]::NewGuid().ToString('N'))
+            $helpErr = Join-Path $env:TEMP ("rac-herr-{0}.txt" -f [guid]::NewGuid().ToString('N'))
+            [void](Invoke-RacProcess -RacArgs @('help') -StdOut $helpOut -StdErr $helpErr)
+            $helpText = (Read-AutoEncoding -Path $helpOut).Trim()
+            if ($helpText -eq '') { $helpText = (Read-AutoEncoding -Path $helpErr).Trim() }
+            Write-StackLogBlock -Level 'ERROR' -Title 'cluster: rac help output (syntax reference)' -Text $helpText -MaxLines 200
+            Remove-Item $helpOut, $helpErr -Force -ErrorAction SilentlyContinue
+        }
+        catch {
+            Write-StackLog -Level 'ERROR' -Message "cluster: failed to dump rac help: $($_.Exception.Message)"
+        }
+
         return @{ Ok = $false; Records = @(); Error = $lastError }
     }
-
     # --- cluster list -----------------------------------------------------------
     $clusterList = Invoke-Rac -Commands @('cluster', 'list')
     if (-not $clusterList.Ok -or $clusterList.Records.Count -eq 0) {
