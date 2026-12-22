@@ -62,12 +62,91 @@ function Convert-RacRecords {
     return ,$records.ToArray()
 }
 
+# --- temporary RAS management (started for the run, stopped afterwards) ------
+function Test-PortFree {
+    param([int]$Port)
+    $listener = $null
+    try {
+        $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $Port)
+        $listener.Start()
+        return $true
+    }
+    catch { return $false }
+    finally {
+        if ($listener) { try { $listener.Stop() } catch {} }
+    }
+}
+
+function Test-TcpPortOpen {
+    param([int]$Port)
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $iar = $client.BeginConnect('127.0.0.1', $Port, $null, $null)
+        if ($iar.AsyncWaitHandle.WaitOne(1500)) {
+            $client.EndConnect($iar)
+            return $true
+        }
+        return $false
+    }
+    catch { return $false }
+    finally { try { $client.Close() } catch {} }
+}
+
+function Start-ClusterRas {
+    param([string]$RasPath, [int]$PreferredPort)
+
+    foreach ($port in ($PreferredPort..($PreferredPort + 5))) {
+        if (-not (Test-PortFree -Port $port)) {
+            Write-StackLog -Level 'INFO' -Message "cluster: ras port $port is busy, trying next"
+            continue
+        }
+        # "--port=" first, plain daemon (default 1545) as fallback
+        foreach ($argSet in @(@('daemon', "--port=$port"), @('daemon'))) {
+            $actualPort = $port
+            if ($argSet.Count -eq 1) { $actualPort = 1545 }
+            Write-StackLog -Level 'DEBUG' -Message "cluster: starting ras: $($argSet -join ' ')"
+            $proc = Start-Process -FilePath $RasPath -ArgumentList $argSet -WindowStyle Hidden -PassThru
+            Start-Sleep -Seconds 2
+            if ($proc.HasExited) {
+                Write-StackLog -Level 'WARN' -Message "cluster: ras exited immediately with code $($proc.ExitCode)"
+                continue
+            }
+            for ($i = 0; $i -lt 10; $i++) {
+                if ($proc.HasExited) { break }
+                if (Test-TcpPortOpen -Port $actualPort) {
+                    Write-StackLog -Level 'INFO' -Message "cluster: temporary RAS is listening on port $actualPort (PID $($proc.Id))"
+                    return @{ Pid = $proc.Id; Port = $actualPort }
+                }
+                Start-Sleep -Milliseconds 800
+            }
+            if (-not $proc.HasExited) {
+                Write-StackLog -Level 'WARN' -Message "cluster: ras started but port $actualPort did not open - stopping it"
+                try { $proc.Kill() } catch {}
+            }
+        }
+    }
+    return $null
+}
+
+function Stop-ClusterRas {
+    param([int]$RasPid)
+    Write-StackLog -Level 'INFO' -Message "cluster: stopping temporary RAS (PID $RasPid)"
+    try {
+        [void](Start-Process -FilePath $env:ComSpec -ArgumentList "/c taskkill /PID $RasPid /T /F" -WindowStyle Hidden -Wait)
+    }
+    catch {
+        try { Stop-Process -Id $RasPid -Force -ErrorAction SilentlyContinue } catch {}
+    }
+}
+
 function Get-ClusterFacts {
     [CmdletBinding()]
     param(
         [string]$ClusterHost    = 'localhost',
         [int]$ClusterPort       = 1540,
         [string]$RacPath        = '',
+        [switch]$StartRas,
+        [int]$RasPort           = 1560,
         [string]$ClusterUser    = '',
         [string]$ClusterPassword = '',
         [string]$AgentUser      = '',
@@ -224,7 +303,7 @@ function Get-ClusterFacts {
 
         if ($refusedCount -ge 1) {
             if ($timedOutCount -ge 1) {
-                $lastError = ("administration server (RAS) not found: on port {0} the cluster agent (ragent) is listening but does not speak the RAS protocol (timeout), on port {1} connection refused. Start the administration server: '{2}' daemon (listens on 1545 by default)" -f $ClusterPort, ($ports | Where-Object { $_ -ne $ClusterPort } | Select-Object -First 1), $rac)
+                $lastError = ("administration server (RAS) not found: on port {0} the cluster agent (ragent) is listening but does not speak the RAS protocol (timeout), on port {1} connection refused. Start the administration server: '{2}' daemon (listens on 1545 by default)" -f $ClusterPort, ($ports | Where-Object { $_ -ne $ClusterPort } | Select-Object -First 1), (Join-Path (Split-Path $rac -Parent) 'ras.exe'))
             }
             else {
                 $lastError = ("administration server (RAS) is not listening on ports {0}: '{1}'" -f ($ports -join '/'), $lastError)
@@ -248,8 +327,33 @@ function Get-ClusterFacts {
         return @{ Ok = $false; Records = @(); Error = $lastError }
     }
 
+    $rasPid = 0
+    $rasPort = 0
+
     # --- cluster list -----------------------------------------------------------
     $clusterList = Invoke-Rac -Commands @('cluster', 'list')
+    if (-not $clusterList.Ok -and $StartRas) {
+        # RAS not reachable: start a temporary local one for the run
+        $localRe = '^(localhost|127\.0\.0\.1|' + [regex]::Escape($env:COMPUTERNAME) + ')$'
+        if ($ClusterHost -notmatch $localRe) {
+            Write-StackLog -Level 'WARN' -Message "cluster: temporary RAS can only be started on the local node, but -ClusterHost is '$ClusterHost'"
+        }
+        else {
+            Write-StackLog -Level 'INFO' -Message 'cluster: starting a temporary RAS for this run (will be stopped afterwards)'
+            $ras = Start-ClusterRas -RasPath (Join-Path (Split-Path $rac -Parent) 'ras.exe') -PreferredPort $RasPort
+            if ($ras) {
+                $rasPid = $ras.Pid
+                $rasPort = $ras.Port
+                $ClusterPort = $ras.Port
+                Add-Fact 'meta' 'ras_temp_started' $ras.Port
+                Write-StackLog -Level 'INFO' -Message "cluster: retrying cluster list through temporary RAS on port $($ras.Port)"
+                $clusterList = Invoke-Rac -Commands @('cluster', 'list')
+            }
+            else {
+                Write-StackLog -Level 'ERROR' -Message 'cluster: failed to start temporary RAS'
+            }
+        }
+    }
     if (-not $clusterList.Ok -or $clusterList.Records.Count -eq 0) {
         if ($clusterList.Error -ne '') {
             $hint = ''
@@ -344,5 +448,5 @@ function Get-ClusterFacts {
         Write-StackLog -Level 'INFO' -Message "cluster: scheduled jobs scanned on $jobScanned infobases, failed records = $failedJobs"
     }
 
-    return @{ Zone = $zone; Facts = $facts; Errors = $errors }
+    return @{ Zone = $zone; Facts = $facts; Errors = $errors; RasPid = $rasPid; RasPort = $rasPort }
 }

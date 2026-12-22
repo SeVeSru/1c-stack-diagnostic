@@ -83,6 +83,7 @@ function Get-MssqlFacts {
         [string]$DeepScriptPath = '',
         [string]$Database       = '',
         [int]$TimeoutSec   = 120,
+        [int]$DeepTimeoutSec = 300,
         [switch]$Skip
     )
 
@@ -192,7 +193,7 @@ function Get-MssqlFacts {
                 '-i', $DeepScriptPath,
                 '-W', '-h', '-1',
                 '-s', $script:MssqlFactsDelimiter,
-                '-t', "$TimeoutSec",
+                '-t', "$DeepTimeoutSec",
                 '-o', $deepOut,
                 '-u'
             )

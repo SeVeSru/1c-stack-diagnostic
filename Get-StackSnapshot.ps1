@@ -28,6 +28,7 @@ param(
     [string]$AgentUser       = '',
     [string]$AgentPassword   = '',
     [string]$RacPath         = '',
+    [switch]$StartRas,
 
     # --- deep analysis target ----------------------------------------------------
     [string]$Database = '',
@@ -66,8 +67,8 @@ Write-Host '=== Диагностика стека 1С:Предприятие (р
 
 Write-StackLog -Level 'INFO' -Message "node = $env:COMPUTERNAME; tool root = $scriptRoot"
 Write-StackLog -Level 'INFO' -Message "rules = $RulesPath"
-Write-StackLog -Level 'INFO' -Message ("params: mssql host = {0}; instance = {1}; port = {2}; cluster host = {3}:{4}; rac = {5}; database = {6} (passwords are not logged)" -f `
-    $MssqlHost, $MssqlInstance, $MssqlPort, $ClusterHost, $ClusterPort, $(if ($RacPath -ne '') { $RacPath } else { 'auto' }), $Database)
+Write-StackLog -Level 'INFO' -Message ("params: mssql host = {0}; instance = {1}; port = {2}; cluster host = {3}:{4}; rac = {5}; database = {6}; startRas = {7} (passwords are not logged)" -f `
+    $MssqlHost, $MssqlInstance, $MssqlPort, $ClusterHost, $ClusterPort, $(if ($RacPath -ne '') { $RacPath } else { 'auto' }), $Database, $StartRas.IsPresent)
 
 # --- prompt helpers (interactive mode) ---------------------------------------------
 function Read-MenuChoice {
@@ -220,17 +221,23 @@ if ($Interactive) {
         $cIdx = Read-MenuChoice -Title 'Кластер 1С: адрес сервера администрирования (RAS)' -Options @(
             "Локальный ($ClusterHost`:$ClusterPort)",
             'Другой адрес (host:port)',
+            'Локальный: временно запустить RAS (остановим после диагностики)',
             'Пропустить зону кластера'
         ) -DefaultIndex 0
-        if ($cIdx -eq 1) {
+        if ($cIdx -eq 2) {
+            $StartRas = $true
+            Write-Host '  На время диагностики будет запущен локальный процесс ras.exe (только чтение); после завершения он будет остановлен.' -ForegroundColor DarkCyan
+            Write-StackLog -Level 'INFO' -Message 'menu: temporary RAS requested'
+        }
+        elseif ($cIdx -eq 3) {
+            $SkipCluster = $true
+        }
+        elseif ($cIdx -eq 1) {
             $raw = Read-Input -Prompt 'Адрес host:port' -Default "$ClusterHost`:$ClusterPort"
             if ($raw -match '^(.+):(\d+)$') { $ClusterHost = $Matches[1]; $ClusterPort = [int]$Matches[2] }
             else { $ClusterHost = $raw }
         }
-        elseif ($cIdx -eq 2) {
-            $SkipCluster = $true
-        }
-        Write-StackLog -Level 'INFO' -Message "menu: cluster = ${ClusterHost}:${ClusterPort}; skipped = $SkipCluster"
+        Write-StackLog -Level 'INFO' -Message "menu: cluster = ${ClusterHost}:${ClusterPort}; skipped = $SkipCluster; startRas = $StartRas"
 
         if (-not $SkipCluster) {
             $credIdx = Read-MenuChoice -Title 'Кластер 1С: учётные данные администратора' -Options @(
@@ -281,10 +288,16 @@ Write-Host ("      показателей: {0}" -f $mssql.Facts.Count)
 Write-Host '[3/3] Кластер 1С...' -ForegroundColor Cyan
 $cluster = Get-ClusterFacts -ClusterHost $ClusterHost -ClusterPort $ClusterPort `
     -RacPath $RacPath -ClusterUser $ClusterUser -ClusterPassword $ClusterPassword `
-    -AgentUser $AgentUser -AgentPassword $AgentPassword -Skip:$SkipCluster
+    -AgentUser $AgentUser -AgentPassword $AgentPassword -Skip:$SkipCluster `
+    -StartRas:$StartRas -RasPort 1560
 foreach ($f in $cluster.Facts)  { $allFacts.Add($f) }
 foreach ($e in $cluster.Errors) { $allErrors.Add("cluster: $e") }
 Write-Host ("      показателей: {0}" -f $cluster.Facts.Count)
+
+# temporary RAS must be stopped no matter what happens below
+$rasPid = 0
+if ($cluster.RasPid) { $rasPid = [int]$cluster.RasPid }
+try {
 
 Write-StackLog -Level 'INFO' -Message ("collected: windows = {0}, mssql = {1}, cluster = {2}, total = {3}" -f `
     $os.Facts.Count, $mssql.Facts.Count, $cluster.Facts.Count, $allFacts.Count)
@@ -367,6 +380,15 @@ if ($allErrors.Count -gt 0) {
     foreach ($e in $allErrors) {
         Write-Host "Внимание: $e" -ForegroundColor DarkYellow
         Write-StackLog -Level 'ERROR' -Message "collector error: $e"
+    }
+}
+
+}
+finally {
+    if ($rasPid -gt 0) {
+        Stop-ClusterRas -RasPid $rasPid
+        Write-Host '      временный RAS остановлен.' -ForegroundColor DarkCyan
+        Write-StackLog -Level 'INFO' -Message 'temporary RAS stopped'
     }
 }
 
