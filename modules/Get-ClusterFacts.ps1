@@ -105,10 +105,16 @@ function Start-ClusterRas {
             $actualPort = $port
             if ($argSet.Count -eq 1) { $actualPort = 1545 }
             Write-StackLog -Level 'DEBUG' -Message "cluster: starting ras: $($argSet -join ' ')"
-            $proc = Start-Process -FilePath $RasPath -ArgumentList $argSet -WindowStyle Hidden -PassThru
+            $rasOut = Join-Path $env:TEMP ("ras-start-out-{0}.txt" -f [guid]::NewGuid().ToString('N'))
+            $rasErr = Join-Path $env:TEMP ("ras-start-err-{0}.txt" -f [guid]::NewGuid().ToString('N'))
+            $proc = Start-Process -FilePath $RasPath -ArgumentList $argSet -WindowStyle Hidden -PassThru `
+                -RedirectStandardOutput $rasOut -RedirectStandardError $rasErr
             Start-Sleep -Seconds 2
             if ($proc.HasExited) {
-                Write-StackLog -Level 'WARN' -Message "cluster: ras exited immediately with code $($proc.ExitCode)"
+                $rasErrText = (Read-AutoEncoding -Path $rasErr).Trim()
+                if ($rasErrText -eq '') { $rasErrText = (Read-AutoEncoding -Path $rasOut).Trim() }
+                Write-StackLogBlock -Level 'WARN' -Title "cluster: ras exited immediately with code $($proc.ExitCode) [$($argSet -join ' ')]" -Text $rasErrText
+                Remove-Item $rasOut, $rasErr -Force -ErrorAction SilentlyContinue
                 continue
             }
             for ($i = 0; $i -lt 10; $i++) {
@@ -327,8 +333,8 @@ function Get-ClusterFacts {
         return @{ Ok = $false; Records = @(); Error = $lastError }
     }
 
-    $rasPid = 0
-    $rasPort = 0
+    $tempRasPid = 0
+    $tempRasPort = 0
 
     # --- cluster list -----------------------------------------------------------
     $clusterList = Invoke-Rac -Commands @('cluster', 'list')
@@ -342,8 +348,8 @@ function Get-ClusterFacts {
             Write-StackLog -Level 'INFO' -Message 'cluster: starting a temporary RAS for this run (will be stopped afterwards)'
             $ras = Start-ClusterRas -RasPath (Join-Path (Split-Path $rac -Parent) 'ras.exe') -PreferredPort $RasPort
             if ($ras) {
-                $rasPid = $ras.Pid
-                $rasPort = $ras.Port
+                $tempRasPid = $ras.Pid
+                $tempRasPort = $ras.Port
                 $ClusterPort = $ras.Port
                 Add-Fact 'meta' 'ras_temp_started' $ras.Port
                 Write-StackLog -Level 'INFO' -Message "cluster: retrying cluster list through temporary RAS on port $($ras.Port)"
@@ -356,12 +362,8 @@ function Get-ClusterFacts {
     }
     if (-not $clusterList.Ok -or $clusterList.Records.Count -eq 0) {
         if ($clusterList.Error -ne '') {
-            $hint = ''
-            if ($clusterList.Error -match 'RAS|отверг') {
-                $hint = ' Проверьте, что запущена служба «1C:Enterprise ... Remote Server» (ras) и порт администрирования доступен.'
-            }
-            $errors.Add("rac cluster list: $($clusterList.Error).$hint")
-            Write-StackLog -Level 'ERROR' -Message "cluster: cluster list failed: $($clusterList.Error)$hint"
+            $errors.Add("rac cluster list: $($clusterList.Error)")
+            Write-StackLog -Level 'ERROR' -Message "cluster: cluster list failed: $($clusterList.Error)"
         }
         else {
             Write-StackLog -Level 'ERROR' -Message 'cluster: cluster list returned no clusters'
@@ -448,5 +450,5 @@ function Get-ClusterFacts {
         Write-StackLog -Level 'INFO' -Message "cluster: scheduled jobs scanned on $jobScanned infobases, failed records = $failedJobs"
     }
 
-    return @{ Zone = $zone; Facts = $facts; Errors = $errors; RasPid = $rasPid; RasPort = $rasPort }
+    return @{ Zone = $zone; Facts = $facts; Errors = $errors; RasPid = $tempRasPid; RasPort = $tempRasPort }
 }
