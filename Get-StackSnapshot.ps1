@@ -188,7 +188,27 @@ if ($Interactive) {
         }
 
         if (-not $SkipMssql -and $Database -eq '') {
-            $Database = Read-Input -Prompt 'Имя базы 1С для углублённого анализа (Enter — пропустить)'
+            # offer the databases actually present on the server (like a picker)
+            Write-Host ''
+            Write-Host '  Запрашиваю список баз на сервере...' -ForegroundColor DarkCyan
+            $dbs = @(Get-SqlUserDatabaseList -Server $MssqlHost -Instance $MssqlInstance -Port $MssqlPort `
+                        -SqlUser $SqlUser -SqlPassword $SqlPassword)
+            if ($dbs.Count -gt 0) {
+                Write-StackLog -Level 'INFO' -Message "menu: database list fetched ($($dbs.Count) databases)"
+                $opts = @($dbs) + 'Другая база (ввести имя вручную)' + 'Пропустить углублённый анализ'
+                $dIdx = Read-MenuChoice -Title 'База 1С для углублённого анализа' -Options $opts -DefaultIndex 0
+                $pickedDb = $opts[$dIdx]
+                if ($pickedDb -eq 'Другая база (ввести имя вручную)') {
+                    $Database = Read-Input -Prompt 'Имя базы'
+                }
+                elseif ($pickedDb -ne 'Пропустить углублённый анализ') {
+                    $Database = $pickedDb
+                }
+            }
+            else {
+                Write-StackLog -Level 'INFO' -Message 'menu: database list not available - manual input'
+                $Database = Read-Input -Prompt 'Имя базы 1С для углублённого анализа (Enter — пропустить)'
+            }
             if ($Database -ne '') {
                 Write-StackLog -Level 'INFO' -Message "menu: deep analysis database = $Database"
             }

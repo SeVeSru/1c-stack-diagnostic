@@ -25,6 +25,52 @@ function Find-SqlCmd {
     return $null
 }
 
+function Get-SqlUserDatabaseList {
+    [CmdletBinding()]
+    param(
+        [string]$Server    = 'localhost',
+        [string]$Instance  = '',
+        [int]$Port         = 0,
+        [string]$SqlUser   = '',
+        [string]$SqlPassword = '',
+        [int]$TimeoutSec   = 20
+    )
+
+    $sqlcmd = Find-SqlCmd
+    if (-not $sqlcmd) { return @() }
+
+    $target = $Server
+    if ($Port -gt 0)          { $target = "$Server,$Port" }
+    elseif ($Instance -ne '') { $target = "$Server\$Instance" }
+
+    $outFile = Join-Path $env:TEMP ("mssql-dblist-{0}.txt" -f $PID)
+    $listArgs = @(
+        '-S', $target,
+        '-Q', "SET NOCOUNT ON; SELECT name FROM sys.databases WHERE database_id > 4 AND source_database_id IS NULL AND state = 0 ORDER BY name;",
+        '-W', '-h', '-1',
+        '-t', "$TimeoutSec",
+        '-o', $outFile,
+        '-u'
+    )
+    if ($SqlUser -ne '') { $listArgs += @('-U', $SqlUser, '-P', $SqlPassword) }
+    else                 { $listArgs += @('-E') }
+
+    try {
+        [void](& $sqlcmd @listArgs 2>&1)
+        if ($LASTEXITCODE -ne 0) { return @() }
+        $names = Get-Content -Path $outFile -Encoding Unicode -ErrorAction Stop |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            ForEach-Object { $_.Trim() }
+        return @($names)
+    }
+    catch {
+        return @()
+    }
+    finally {
+        if (Test-Path $outFile) { Remove-Item $outFile -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Get-MssqlFacts {
     [CmdletBinding()]
     param(

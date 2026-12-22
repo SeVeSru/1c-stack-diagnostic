@@ -167,6 +167,7 @@ function Get-ClusterFacts {
         $attempt = 0
         $positionalBroken = $false
         $refusedCount = 0
+        $timedOutCount = 0
 
         foreach ($plan in $plans) {
             $attempt++
@@ -208,6 +209,9 @@ function Get-ClusterFacts {
                 elseif ($errText -match 'отверг запрос|connection refused|не удается установить подключение') {
                     $refusedCount++
                 }
+                elseif ($errText -match 'timed out and was killed') {
+                    $timedOutCount++
+                }
             }
             catch {
                 $lastError = $_.Exception.Message
@@ -218,8 +222,13 @@ function Get-ClusterFacts {
             }
         }
 
-        if ($refusedCount -ge $ports.Count) {
-            $lastError = "administration server (RAS) is not listening on ports $($ports -join '/'): '$lastError'"
+        if ($refusedCount -ge 1) {
+            if ($timedOutCount -ge 1) {
+                $lastError = ("administration server (RAS) not found: on port {0} the cluster agent (ragent) is listening but does not speak the RAS protocol (timeout), on port {1} connection refused. Start the administration server: '{2}' daemon (listens on 1545 by default)" -f $ClusterPort, ($ports | Where-Object { $_ -ne $ClusterPort } | Select-Object -First 1), $rac)
+            }
+            else {
+                $lastError = ("administration server (RAS) is not listening on ports {0}: '{1}'" -f ($ports -join '/'), $lastError)
+            }
         }
 
         # all plans failed: dump rac help into the log for syntax analysis

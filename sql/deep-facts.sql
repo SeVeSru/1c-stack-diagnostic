@@ -51,7 +51,6 @@ BEGIN TRY
 END TRY
 BEGIN CATCH END CATCH;
 
-DECLARE @dbid int = DB_ID();
 BEGIN TRY
     ;WITH fr AS (
         SELECT ips.avg_fragmentation_in_percent AS frag_pct
@@ -122,6 +121,89 @@ BEGIN TRY
     SELECT TOP (1) 'deep', 'deep_non1c_top_table',
            name + ' (' + CAST(size_mb AS NVARCHAR(20)) + ' MB)'
     FROM nt ORDER BY size_mb DESC;
+END TRY
+BEGIN CATCH END CATCH;
+GO
+
+-- ---------------------------------------------------------------------------
+-- ---------------------------------------------------------------------------
+-- 5. 1C workload profile (table classification by platform naming)
+-- ---------------------------------------------------------------------------
+BEGIN TRY
+    ;WITH by_obj AS (
+        SELECT ps.object_id,
+               SUM(CASE WHEN ps.index_id IN (0, 1) THEN ps.row_count ELSE 0 END) AS total_rows,
+               SUM(CASE WHEN ps.index_id IN (0, 1) THEN ps.reserved_page_count ELSE 0 END) * 8 / 1024 AS data_mb,
+               SUM(CASE WHEN ps.index_id > 1 THEN ps.used_page_count ELSE 0 END) * 8 / 1024 AS index_mb
+        FROM sys.dm_db_partition_stats AS ps
+        GROUP BY ps.object_id
+    ),
+    categorized AS (
+        SELECT t.object_id, t.name,
+               CASE
+                    WHEN t.name LIKE '%\_VT%' ESCAPE '\' THEN 'tabular_section'
+
+                    WHEN t.name LIKE '\_Reference%' ESCAPE '\'       THEN 'reference'
+                    WHEN t.name LIKE '\_DocumentJournal%' ESCAPE '\' THEN 'document_journal'
+                    WHEN t.name LIKE '\_Document%' ESCAPE '\'        THEN 'document'
+
+                    WHEN t.name LIKE '\_AccumRgT%' ESCAPE '\'        THEN 'accumreg_totals'
+                    WHEN t.name LIKE '\_AccumRgOpt%' ESCAPE '\'      THEN 'accumreg_totals'
+                    WHEN t.name LIKE '\_AccumRgChngR%' ESCAPE '\'    THEN 'accumreg_movements'
+                    WHEN t.name LIKE '\_AccumRgDl%' ESCAPE '\'       THEN 'accumreg_movements'
+                    WHEN t.name LIKE '\_AccumRg%' ESCAPE '\'         THEN 'accumreg_movements'
+
+                    WHEN t.name LIKE '\_InfoRgChngR%' ESCAPE '\'     THEN 'inforeg'
+                    WHEN t.name LIKE '\_InfoRgSL%' ESCAPE '\'        THEN 'inforeg'
+                    WHEN t.name LIKE '\_InfoRgSF%' ESCAPE '\'        THEN 'inforeg'
+                    WHEN t.name LIKE '\_InfoRg%' ESCAPE '\'          THEN 'inforeg'
+
+                    WHEN t.name LIKE '\_AccRgChngR%' ESCAPE '\'      THEN 'accreg'
+                    WHEN t.name LIKE '\_AccRgED%' ESCAPE '\'         THEN 'accreg'
+                    WHEN t.name LIKE '\_AccRgAT%' ESCAPE '\'         THEN 'accreg'
+                    WHEN t.name LIKE '\_AccRgCT%' ESCAPE '\'         THEN 'accreg'
+                    WHEN t.name LIKE '\_AccRg%' ESCAPE '\'           THEN 'accreg'
+
+                    WHEN t.name LIKE '\_CalcRgChngR%' ESCAPE '\'     THEN 'calcreg'
+                    WHEN t.name LIKE '\_CalcRgActPer%' ESCAPE '\'    THEN 'calcreg'
+                    WHEN t.name LIKE '\_CalcRgRecalc%' ESCAPE '\'    THEN 'calcreg'
+                    WHEN t.name LIKE '\_CalcRgDR%' ESCAPE '\'        THEN 'calcreg'
+                    WHEN t.name LIKE '\_CalcRg%' ESCAPE '\'          THEN 'calcreg'
+
+                    WHEN t.name LIKE '\_Chrc%' ESCAPE '\'            THEN 'chrc'
+                    WHEN t.name LIKE '\_Acc%' ESCAPE '\'             THEN 'accchrt'
+                    WHEN t.name LIKE '\_Enum%' ESCAPE '\'            THEN 'enum'
+                    WHEN t.name LIKE '\_Const%' ESCAPE '\'           THEN 'const'
+
+                    WHEN t.name LIKE '\_Node%' ESCAPE '\'            THEN 'platform_other'
+                    WHEN t.name LIKE '\_Sequence%' ESCAPE '\'        THEN 'platform_other'
+                    WHEN t.name LIKE '\_Task%' ESCAPE '\'            THEN 'platform_other'
+                    WHEN t.name LIKE '\_BProc%' ESCAPE '\'           THEN 'platform_other'
+                    WHEN t.name LIKE '\_BPRg%' ESCAPE '\'            THEN 'platform_other'
+
+                    WHEN t.name LIKE '\_%' ESCAPE '\'                THEN 'platform_other'
+                    ELSE 'non_1c'
+               END AS category
+        FROM sys.objects AS t
+        WHERE t.is_ms_shipped = 0
+    ),
+    agg AS (
+        SELECT c.category,
+               COUNT(*) AS tables_count,
+               ISNULL(SUM(b.total_rows), 0) AS total_rows,
+               ISNULL(SUM(b.data_mb), 0) AS data_mb,
+               ISNULL(SUM(b.index_mb), 0) AS index_mb
+        FROM categorized AS c
+        LEFT JOIN by_obj AS b ON b.object_id = c.object_id
+        GROUP BY c.category
+    )
+    INSERT #deep
+    SELECT 'deep', 'deep_1c_' + category,
+           CAST(tables_count AS NVARCHAR(20)) + ' tables / '
+           + CAST(total_rows AS NVARCHAR(30)) + ' rows / '
+           + CAST(data_mb AS NVARCHAR(20)) + ' MB data + '
+           + CAST(index_mb AS NVARCHAR(20)) + ' MB indexes'
+    FROM agg;
 END TRY
 BEGIN CATCH END CATCH;
 GO
