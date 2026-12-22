@@ -98,17 +98,22 @@ function Test-TcpPortOpen {
 }
 
 function Start-ClusterRas {
-    param([string]$RasPath, [int]$PreferredPort)
+    param([string]$RasPath, [int]$PreferredPort, [string]$AgentAddr)
 
-    foreach ($port in ($PreferredPort..($PreferredPort + 40))) {
+    foreach ($port in ($PreferredPort..($PreferredPort + 15))) {
         if (-not (Test-PortFree -Port $port)) {
             Write-StackLog -Level 'INFO' -Message "cluster: ras port $port is busy, trying next"
             continue
         }
-        # "--port=" first, plain daemon (default 1545) as fallback
-        foreach ($argSet in @(@('daemon', "--port=$port"), @('daemon'))) {
+        # 8.5: "ras cluster <agent-addr>" - proxy for one cluster, --port = port for rac
+        # 8.3: "ras daemon" - universal admin server, default port 1545
+        foreach ($argSet in @(
+                @('cluster', "--port=$port", $AgentAddr),
+                @('cluster', $AgentAddr, "--port=$port"),
+                @('daemon', "--port=$port"),
+                @('daemon'))) {
             $actualPort = $port
-            if ($argSet.Count -eq 1) { $actualPort = 1545 }
+            if ($argSet[0] -eq 'daemon' -and $argSet.Count -eq 1) { $actualPort = 1545 }
             Write-StackLog -Level 'DEBUG' -Message "cluster: starting ras: $($argSet -join ' ')"
             $rasOut = Join-Path $env:TEMP ("ras-start-out-{0}.txt" -f [guid]::NewGuid().ToString('N'))
             $rasErr = Join-Path $env:TEMP ("ras-start-err-{0}.txt" -f [guid]::NewGuid().ToString('N'))
@@ -358,7 +363,7 @@ function Get-ClusterFacts {
         }
         else {
             Write-StackLog -Level 'INFO' -Message 'cluster: starting a temporary RAS for this run (will be stopped afterwards)'
-            $ras = Start-ClusterRas -RasPath (Join-Path (Split-Path $rac -Parent) 'ras.exe') -PreferredPort $RasPort
+            $ras = Start-ClusterRas -RasPath (Join-Path (Split-Path $rac -Parent) 'ras.exe') -PreferredPort $RasPort -AgentAddr "$ClusterHost`:$ClusterPort"
             if ($ras) {
                 $tempRasPid = $ras.Pid
                 $tempRasPort = $ras.Port
