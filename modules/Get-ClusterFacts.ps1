@@ -252,7 +252,7 @@ function Get-ClusterFacts {
     # The admin server (RAS) may listen on the requested port, 1545 (8.5
     # default) or 1540 (8.3 default) - all reasonable ports are tried.
     function Invoke-Rac {
-        param([string[]]$Commands, [string[]]$ObjectOpts = @())
+        param([string[]]$Commands, [string[]]$ObjectOpts = @(), [switch]$NoHelpDump)
 
         $ports = @($ClusterPort, 1545, 1540) | Select-Object -Unique
 
@@ -335,17 +335,19 @@ function Get-ClusterFacts {
         }
 
         # all plans failed: dump rac help into the log for syntax analysis
-        try {
-            $helpOut = Join-Path $env:TEMP ("rac-help-{0}.txt" -f [guid]::NewGuid().ToString('N'))
-            $helpErr = Join-Path $env:TEMP ("rac-herr-{0}.txt" -f [guid]::NewGuid().ToString('N'))
-            [void](Invoke-RacProcess -RacArgs @('help') -StdOut $helpOut -StdErr $helpErr -TimeoutSec 20)
-            $helpText = (Read-AutoEncoding -Path $helpOut).Trim()
-            if ($helpText -eq '') { $helpText = (Read-AutoEncoding -Path $helpErr).Trim() }
-            Write-StackLogBlock -Level 'ERROR' -Title 'cluster: rac help output (syntax reference)' -Text $helpText -MaxLines 200
-            Remove-Item $helpOut, $helpErr -Force -ErrorAction SilentlyContinue
-        }
-        catch {
-            Write-StackLog -Level 'ERROR' -Message "cluster: failed to dump rac help: $($_.Exception.Message)"
+        if (-not $NoHelpDump) {
+            try {
+                $helpOut = Join-Path $env:TEMP ("rac-help-{0}.txt" -f [guid]::NewGuid().ToString('N'))
+                $helpErr = Join-Path $env:TEMP ("rac-herr-{0}.txt" -f [guid]::NewGuid().ToString('N'))
+                [void](Invoke-RacProcess -RacArgs @('help') -StdOut $helpOut -StdErr $helpErr -TimeoutSec 20)
+                $helpText = (Read-AutoEncoding -Path $helpOut).Trim()
+                if ($helpText -eq '') { $helpText = (Read-AutoEncoding -Path $helpErr).Trim() }
+                Write-StackLogBlock -Level 'ERROR' -Title 'cluster: rac help output (syntax reference)' -Text $helpText -MaxLines 200
+                Remove-Item $helpOut, $helpErr -Force -ErrorAction SilentlyContinue
+            }
+            catch {
+                Write-StackLog -Level 'ERROR' -Message "cluster: failed to dump rac help: $($_.Exception.Message)"
+            }
         }
 
         return @{ Ok = $false; Records = @(); Error = $lastError }
@@ -482,16 +484,17 @@ function Get-ClusterFacts {
     foreach ($ib in ($infobases.Records | Select-Object -First 20)) {
         $ibId = $ib['infobase']
         if ([string]::IsNullOrEmpty($ibId)) { continue }
-        $jobs = Invoke-Rac -Commands @('scheduled-jobs', 'list') -ObjectOpts @("--cluster=$clusterId", "--infobase=$ibId")
-        if (-not $jobs.Ok) { continue }
-        # 'scheduled-jobs' mode does not exist in rac 8.5 - detect help output instead of records
+        $jobs = Invoke-Rac -Commands @('scheduled-jobs', 'list') -ObjectOpts @("--cluster=$clusterId", "--infobase=$ibId") -NoHelpDump
+        # 'scheduled-jobs' mode does not exist in rac 8.5: every layout fails with a
+        # parameter parse error and no records come back - detect once and skip all
         if ($null -eq $jobsSupported) {
-            $jobsSupported = (Test-RecordsHaveKey -Records $jobs.Records -Key 'job')
+            $jobsSupported = ($jobs.Ok -and (Test-RecordsHaveKey -Records $jobs.Records -Key 'job'))
             if (-not $jobsSupported) {
                 Write-StackLog -Level 'INFO' -Message 'cluster: scheduled-jobs mode is not supported by this rac version - skipping job scan'
                 break
             }
         }
+        if (-not $jobs.Ok) { continue }
         $jobScanned++
         foreach ($rec in $jobs.Records) {
             foreach ($val in $rec.Values) {
