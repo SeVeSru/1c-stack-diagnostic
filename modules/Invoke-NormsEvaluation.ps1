@@ -46,6 +46,10 @@ function Test-NormRule {
         'exists' {
             return ($(if ($raw -ne '') { 'ok' } else { 'violation' }))
         }
+        'contains' {
+            $expected = [string]$Check.value
+            return ($(if ($raw.ToLower().Contains($expected.ToLower())) { 'ok' } else { 'violation' }))
+        }
         default { return 'unknown' }
     }
 }

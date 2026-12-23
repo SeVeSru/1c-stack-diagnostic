@@ -412,6 +412,13 @@ function Get-ClusterFacts {
     if ($clusterInfo.Ok -and $clusterInfo.Records.Count -gt 0) {
         $name = $clusterInfo.Records[0]['name']
         if ($name) { Add-Fact 'cluster' 'cluster_name' $name }
+        # cluster control parameters (ITS check-list: restart by memory, kill-problem-processes...)
+        foreach ($k in 'kill-problem-processes', 'max-memory-size', 'expiration-timeout',
+                       'session-fault-tolerance-level', 'load-balancing-mode', 'security-level',
+                       'ping-period', 'ping-timeout') {
+            $v = $clusterInfo.Records[0][$k]
+            if ($null -ne $v) { Add-Fact 'info' ('cluster_' + ($k -replace '-', '_')) $v }
+        }
     }
 
     # --- infobases --------------------------------------------------------------
