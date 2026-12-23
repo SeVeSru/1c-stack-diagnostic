@@ -47,7 +47,8 @@ function Export-StackMarkdown {
         [void]$sb.AppendLine()
     }
     foreach ($f in $bad) {
-        [void]$sb.AppendLine("### [$($f.severity -eq 'critical' ? 'Требует действий' : 'Отклонение')] $($f.title) (зона: $($zoneTitles[$f.zone]))")
+    $sevTitle = if ($f.severity -eq 'critical') { 'Требует действий' } else { 'Отклонение' }
+    [void]$sb.AppendLine("### [$sevTitle] $($f.title) (зона: $($zoneTitles[$f.zone]))")
         [void]$sb.AppendLine()
         [void]$sb.AppendLine("- Измерено: **$($f.actual)**")
         [void]$sb.AppendLine("- Норма: $($f.norm)")
