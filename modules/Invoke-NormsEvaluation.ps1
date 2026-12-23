@@ -50,6 +50,14 @@ function Test-NormRule {
             $expected = [string]$Check.value
             return ($(if ($raw.ToLower().Contains($expected.ToLower())) { 'ok' } else { 'violation' }))
         }
+        'in' {
+            # value is a JSON array of acceptable strings
+            $ok = $false
+            foreach ($allowed in @($Check.value)) {
+                if ($raw -ieq [string]$allowed) { $ok = $true; break }
+            }
+            return ($(if ($ok) { 'ok' } else { 'violation' }))
+        }
         default { return 'unknown' }
     }
 }
