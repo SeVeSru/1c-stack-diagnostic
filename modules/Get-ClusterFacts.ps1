@@ -354,6 +354,13 @@ function Get-ClusterFacts {
     $tempRasPid = 0
     $tempRasPort = 0
 
+    function Test-RecordsHaveKey {
+        param($Records, [string]$Key)
+        foreach ($r in $Records) {
+            if ($r.ContainsKey($Key) -and -not [string]::IsNullOrWhiteSpace([string]$r[$Key])) { return $true }
+        }
+        return $false
+    }
     # --- cluster list -----------------------------------------------------------
     $clusterList = Invoke-Rac -Commands @('cluster', 'list')
     if (-not $clusterList.Ok -and $StartRas) {
@@ -406,8 +413,19 @@ function Get-ClusterFacts {
     }
 
     # --- infobases --------------------------------------------------------------
-    $infobases = Invoke-Rac -Commands @('infobase', 'list') -ObjectOpts @("--cluster=$clusterId")
-    Add-Fact 'cluster' 'infobases_count' $infobases.Records.Count
+    # 8.5: "infobase summary list"; 8.3: "infobase list". Detect by record content.
+    $infobases = Invoke-Rac -Commands @('infobase', 'summary', 'list') -ObjectOpts @("--cluster=$clusterId")
+    if (-not (Test-RecordsHaveKey -Records $infobases.Records -Key 'infobase')) {
+        Write-StackLog -Level 'INFO' -Message 'cluster: infobase summary list returned no records, trying infobase list (8.3 form)'
+        $infobases = Invoke-Rac -Commands @('infobase', 'list') -ObjectOpts @("--cluster=$clusterId")
+    }
+    if (Test-RecordsHaveKey -Records $infobases.Records -Key 'infobase') {
+        Add-Fact 'cluster' 'infobases_count' $infobases.Records.Count
+    }
+    else {
+        Write-StackLog -Level 'WARN' -Message 'cluster: infobase listing is not supported by this rac version'
+        Add-Fact 'cluster' 'infobases_count' -1
+    }
 
     # --- working processes (rphost) ---------------------------------------------
     $processes = Invoke-Rac -Commands @('process', 'list') -ObjectOpts @("--cluster=$clusterId")
@@ -416,16 +434,15 @@ function Get-ClusterFacts {
     if ($processes.Records.Count -gt 0) {
         $memCurrent = @(); $memTotal = @(); $conns = @(); $connSum = 0
         foreach ($rec in $processes.Records) {
-            foreach ($pair in @(
-                @{ field = 'memory-current'; bucket = [ref]$memCurrent },
-                @{ field = 'memory-total';   bucket = [ref]$memTotal })) {
-                $raw = $rec[$pair.field]
-                if ($raw -match '^\d+(\.\d+)?$') {
-                    $pair.bucket.Value += ,([math]::Round([double]$raw / 1MB, 1))
-                }
-                else {
-                    Write-StackLog -Level 'WARN' -Message "cluster: process field '$($pair.field)' is not numeric: '$raw'"
-                }
+            # 8.5 exposes 'memory-size' (current), 8.3 uses 'memory-current'/'memory-total'
+            $rawCur = $rec['memory-size']
+            if ([string]::IsNullOrWhiteSpace($rawCur)) { $rawCur = $rec['memory-current'] }
+            $rawTot = $rec['memory-total']
+            if ($rawCur -match '^\d+(\.\d+)?$') {
+                $memCurrent += ,([math]::Round([double]$rawCur / 1MB, 1))
+            }
+            if ($rawTot -match '^\d+(\.\d+)?$') {
+                $memTotal += ,([math]::Round([double]$rawTot / 1MB, 1))
             }
             $c = $rec['connections']
             if ($c -match '^\d+$') { $conns += ,([int]$c); $connSum += [int]$c }
@@ -447,14 +464,34 @@ function Get-ClusterFacts {
     $sessions = Invoke-Rac -Commands @('session', 'list') -ObjectOpts @("--cluster=$clusterId")
     Add-Fact 'sessions' 'sessions_total' $sessions.Records.Count
 
+    $blockedDbms = 0
+    $blockedLs = 0
+    foreach ($srec in $sessions.Records) {
+        $b1 = $srec['blocked-by-dbms']
+        $b2 = $srec['blocked-by-ls']
+        if ($b1 -match '^\d+$' -and [int]$b1 -gt 0) { $blockedDbms++ }
+        if ($b2 -match '^\d+$' -and [int]$b2 -gt 0) { $blockedLs++ }
+    }
+    Add-Fact 'sessions' 'sessions_blocked_dbms' $blockedDbms
+    Add-Fact 'sessions' 'sessions_blocked_ls' $blockedLs
+
     # --- scheduled jobs errors (best effort, first 20 infobases) -----------------
     $failedJobs = 0
     $jobScanned = 0
+    $jobsSupported = $null
     foreach ($ib in ($infobases.Records | Select-Object -First 20)) {
         $ibId = $ib['infobase']
         if ([string]::IsNullOrEmpty($ibId)) { continue }
         $jobs = Invoke-Rac -Commands @('scheduled-jobs', 'list') -ObjectOpts @("--cluster=$clusterId", "--infobase=$ibId")
         if (-not $jobs.Ok) { continue }
+        # 'scheduled-jobs' mode does not exist in rac 8.5 - detect help output instead of records
+        if ($null -eq $jobsSupported) {
+            $jobsSupported = (Test-RecordsHaveKey -Records $jobs.Records -Key 'job')
+            if (-not $jobsSupported) {
+                Write-StackLog -Level 'INFO' -Message 'cluster: scheduled-jobs mode is not supported by this rac version - skipping job scan'
+                break
+            }
+        }
         $jobScanned++
         foreach ($rec in $jobs.Records) {
             foreach ($val in $rec.Values) {
