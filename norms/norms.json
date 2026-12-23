@@ -1,7 +1,7 @@
 ﻿{
     "meta":  {
                  "name":  "stack-norms",
-                 "version":  "0.5.0",
+                 "version":  "0.6.0",
                  "comment":  "Пороговые значения для оценки снимка сервера 1С:Предприятие (Windows + кластер + MS SQL Server). Все пороги версии 0.1 - практические ориентиры, помечены в поле source. По мере сверки с методикой ИТС значения и источники уточняются.",
                  "severity_meaning":  {
                                           "critical":  "Требует действий: риск потери данных или заметное замедление работы",
@@ -812,6 +812,134 @@
                       "advice":  "Проверьте настройки перезапуска по памяти в свойствах кластера (Check-list ИТС).",
                       "source":  "ИТС «Check-list по настройке рабочих серверов в продукционной зоне»",
                       "title":  "Параметры перезапуска процессов кластера"
+                  },
+                  {
+                      "id":  "win_pending_reboot",
+                      "zone":  "windows",
+                      "metric":  "os_pending_reboot",
+                      "check":  {
+                                    "type":  "equals",
+                                    "value":  0
+                                },
+                      "severity":  "info",
+                      "weight":  2,
+                      "norm_text":  "Нет ожидания перезагрузки (обновления/компоненты)",
+                      "impact":  "Ожидаемая перезагрузка может активироваться регламентом и неожиданно остановить сервер 1С/СУБД.",
+                      "advice":  "Планируйте перезагрузку в технологическое окно.",
+                      "source":  "практика",
+                      "title":  "Ожидание перезагрузки"
+                  },
+                  {
+                      "id":  "win_disk_latency",
+                      "zone":  "windows",
+                      "metric":  "disk_latency_max_ms",
+                      "check":  {
+                                    "type":  "lte",
+                                    "value":  20
+                                },
+                      "severity":  "warning",
+                      "weight":  4,
+                      "norm_text":  "Среднее время отклика физических дисков не более 20 мс",
+                      "impact":  "Долгий отклик дисков тормозит файлы баз 1С и журнал SQL Server.",
+                      "advice":  "Проверьте тип дисков (SSD/HDD), RAID, очередь и антивирусные исключения.",
+                      "source":  "практика (ориентир ИТС для данных 10-20 мс)",
+                      "title":  "Задержка физических дисков"
+                  },
+                  {
+                      "id":  "mssql_sa_enabled",
+                      "zone":  "mssql",
+                      "metric":  "x_sa_login_enabled",
+                      "check":  {
+                                    "type":  "equals",
+                                    "value":  0
+                                },
+                      "severity":  "info",
+                      "weight":  2,
+                      "norm_text":  "Логин sa отключён (или отсутствует в активных)",
+                      "impact":  "Активный sa с известным паролем - типичная цель атак и источник несанкционированных изменений.",
+                      "advice":  "Отключите sa (ALTER LOGIN sa DISABLE) и работайте через выделенные логины.",
+                      "source":  "практика; документация Microsoft",
+                      "title":  "Активность логина sa"
+                  },
+                  {
+                      "id":  "mssql_logins_policy",
+                      "zone":  "mssql",
+                      "metric":  "x_logins_without_policy",
+                      "check":  {
+                                    "type":  "equals",
+                                    "value":  0
+                                },
+                      "severity":  "info",
+                      "weight":  2,
+                      "norm_text":  "У всех SQL-логинов включена проверка политики паролей",
+                      "impact":  "Логины без политики паролей допускают простые/пустые пароли.",
+                      "advice":  "ALTER LOGIN ... WITH CHECK_POLICY = ON.",
+                      "source":  "практика",
+                      "title":  "Политика паролей SQL-логинов"
+                  },
+                  {
+                      "id":  "mssql_suspect_pages",
+                      "zone":  "mssql",
+                      "metric":  "x_suspect_pages_count",
+                      "check":  {
+                                    "type":  "equals",
+                                    "value":  0
+                                },
+                      "severity":  "critical",
+                      "weight":  6,
+                      "norm_text":  "Таблица suspect_pages пуста",
+                      "impact":  "Записи в suspect_pages - зафиксированные повреждения страниц данных; работа с повреждёнными страницами опасна потерей данных.",
+                      "advice":  "Немедленно выполните DBCC CHECKDB базы, найдите источники повреждений (диски/память) и восстановите из бэкапа при необходимости.",
+                      "source":  "практика; документация Microsoft",
+                      "title":  "Повреждённые страницы (suspect_pages)"
+                  },
+                  {
+                      "id":  "mssql_backup_job",
+                      "zone":  "mssql",
+                      "metric":  "x_backup_job_exists",
+                      "check":  {
+                                    "type":  "gte",
+                                    "value":  1
+                                },
+                      "severity":  "critical",
+                      "weight":  6,
+                      "norm_text":  "В SQL Agent есть задание резервного копирования",
+                      "impact":  "Отсутствие задания бэкапа означает, что резервное копирование не автоматизировано.",
+                      "advice":  "Настройте Maintenance Plan/скрипт бэкапов (ИТС «Регламентные операции на уровне СУБД»).",
+                      "source":  "ИТС «Регламентные операции на уровне СУБД для MS SQL Server»",
+                      "title":  "Задание бэкапа в SQL Agent"
+                  },
+                  {
+                      "id":  "mssql_maintenance_job",
+                      "zone":  "mssql",
+                      "metric":  "x_maintenance_job_exists",
+                      "check":  {
+                                    "type":  "gte",
+                                    "value":  1
+                                },
+                      "severity":  "warning",
+                      "weight":  4,
+                      "norm_text":  "В SQL Agent есть задание обслуживания индексов/статистик",
+                      "impact":  "Без регламента индексы фрагментируются, статистики устаревают - планы запросов деградируют.",
+                      "advice":  "Настройте регулярную реиндексацию и обновление статистик (ИТС «Регламентные операции на уровне СУБД»).",
+                      "source":  "ИТС «Регламентные операции на уровне СУБД для MS SQL Server»",
+                      "title":  "Задание обслуживания индексов"
+                  },
+                  {
+                      "id":  "mssql_mem_plancache",
+                      "zone":  "mssql",
+                      "metric":  "x_mem_plancache_mb",
+                      "check":  {
+                                    "type":  "lte",
+                                    "value":  8192
+                                },
+                      "severity":  "info",
+                      "weight":  2,
+                      "norm_text":  "Кэш планов не превышает ~8 ГБ",
+                      "impact":  "Раздутый кэш планов вытесняет полезные данные из буферного пула; при ad-hoc нагрузке кэш забивается одноразовыми планами.",
+                      "advice":  "Включите «optimize for ad hoc workloads»; проверьте PLE и использование кэша.",
+                      "source":  "практика",
+                      "title":  "Размер кэша планов"
                   }
               ]
 }

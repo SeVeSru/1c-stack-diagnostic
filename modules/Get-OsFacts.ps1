@@ -222,6 +222,62 @@ function Get-OsFacts {
         Write-StackLog -Level 'ERROR' -Message "windows: virtualization section: $($_.Exception.Message)"
     }
 
+    # --- Pending reboot (CBU, Windows Update, file renames) ---------------------
+    try {
+        $pending = 0
+        if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $pending = 1 }
+        if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $pending = 1 }
+        $pfro = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue
+        if ($pfro -and $pfro.PendingFileRenameOperations.Count -gt 0) { $pending = 1 }
+        Add-Fact 'os' 'os_pending_reboot' $pending
+    }
+    catch {
+        Write-StackLog -Level 'DEBUG' -Message "windows: pending reboot check failed: $($_.Exception.Message)"
+    }
+
+    # --- Physical disk latency (WMI formatted counters are locale-independent) --
+    try {
+        $disks = Get-CimInstance -ClassName Win32_PerfFormattedData_PerfDisk_PhysicalDisk -ErrorAction Stop |
+            Where-Object { $_.Name -ne '_Total' -and $_.AvgDisksecPerTransfer -gt 0 }
+        if ($disks) {
+            $maxLat = ($disks | Measure-Object -Property AvgDisksecPerTransfer -Maximum).Maximum
+            Add-Fact 'disks' 'disk_latency_max_ms' ([math]::Round($maxLat * 1000, 1))
+            Add-Fact 'disks' 'disk_instances' (($disks | ForEach-Object { $_.Name }) -join ', ')
+        }
+    }
+    catch {
+        Write-StackLog -Level 'DEBUG' -Message "windows: disk latency unavailable: $($_.Exception.Message)"
+    }
+
+    # --- Page file location -----------------------------------------------------
+    try {
+        $pf2 = Get-CimInstance -ClassName Win32_PageFileUsage -ErrorAction Stop
+        if ($pf2) {
+            Add-Fact 'memory' 'pagefile_location' (($pf2 | ForEach-Object { $_.Name }) -join ', ')
+        }
+    }
+    catch {}
+
+    # --- Third-party antivirus (SecurityCenter2 or known services) ---------------
+    try {
+        $avName = ''
+        try {
+            $av = Get-CimInstance -Namespace root\SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction Stop |
+                Where-Object { $_.displayName -notmatch 'Windows Defender' } |
+                Select-Object -First 1
+            if ($av) { $avName = $av.displayName }
+        }
+        catch {}
+        if ($avName -eq '') {
+            $known = Get-Service -ErrorAction SilentlyContinue |
+                Where-Object { $_.Status -eq 'Running' -and $_.Name -match 'avp|kav|eset|ekrn|symantec|norton|avast|mcshield|vscan|savservice' } |
+                Select-Object -First 1
+            if ($known) { $avName = $known.DisplayName }
+        }
+        Add-Fact 'antivirus' 'av_thirdparty' $(if ($avName -ne '') { $avName } else { '' })
+    }
+    catch {}
+
     # --- Defender service state -------------------------------------------------
     try {
         $svc = Get-Service -Name WinDefend -ErrorAction SilentlyContinue

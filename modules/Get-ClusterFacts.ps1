@@ -512,6 +512,42 @@ function Get-ClusterFacts {
     Add-Fact 'sessions' 'sessions_blocked_dbms' $blockedDbms
     Add-Fact 'sessions' 'sessions_blocked_ls' $blockedLs
 
+    # --- sessions distribution: by infobase and application (top-3 each) ---------
+    $ibMap = @{}
+    foreach ($ib in $infobases.Records) {
+        $ibId = $ib['infobase']; $ibName = $ib['name']
+        if ($ibId -and $ibName) { $ibMap[$ibId] = $ibName }
+    }
+    $byIb = @{}; $byApp = @{}
+    foreach ($srec in $sessions.Records) {
+        $ibName = $ibMap[[string]$srec['infobase']]
+        if ($ibName) { $byIb[$ibName] = 1 + $byIb[$ibName] }
+        $app = $srec['app-id']
+        if ($app) { $byApp[$app] = 1 + $byApp[$app] }
+    }
+    $top = 1
+    foreach ($kv in ($byIb.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 3)) {
+        Add-Fact 'sessions' "cluster_sessions_top$top" "$($kv.Key) ($($kv.Value) сеансов)"
+        $top++
+    }
+    $top = 1
+    foreach ($kv in ($byApp.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 3)) {
+        Add-Fact 'sessions' "cluster_apps_top$top" "$($kv.Key) ($($kv.Value) сеансов)"
+        $top++
+    }
+
+    # --- connections cross-check (connection list) --------------------------------
+    $conns = Invoke-Rac -Commands @('connection', 'list') -ObjectOpts @("--cluster=$clusterId")
+    if ($conns.Ok -and (Test-RecordsHaveKey -Records $conns.Records -Key 'connection')) {
+        Add-Fact 'connections' 'cluster_connections_total' $conns.Records.Count
+    }
+
+    # --- locks snapshot (rac lock list; skipped if mode absent) -------------------
+    $locks = Invoke-Rac -Commands @('lock', 'list') -ObjectOpts @("--cluster=$clusterId") -NoHelpDump
+    if ($locks.Ok -and (Test-RecordsHaveKey -Records $locks.Records -Key 'lock')) {
+        Add-Fact 'locks' 'cluster_locks_count' $locks.Records.Count
+    }
+
     # --- scheduled jobs errors (best effort, first 20 infobases) -----------------
     $failedJobs = 0
     $jobScanned = 0
