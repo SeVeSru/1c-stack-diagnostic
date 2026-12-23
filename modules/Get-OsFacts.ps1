@@ -55,10 +55,21 @@ function Get-OsFacts {
         Add-Fact 'cpu' 'cpu_logical' $logical
         Add-Fact 'cpu' 'cpu_cores'   $cores
         Add-Fact 'cpu' 'cpu_model'   ($cpus | Select-Object -First 1).Name
+        $clock = ($cpus | Measure-Object -Property MaxClockSpeed -Maximum).Maximum
+        if ($clock) { Add-Fact 'cpu' 'cpu_max_clock_mhz' $clock }
     }
     catch {
         $errors.Add("CPU: $($_.Exception.Message)")
         Write-StackLog -Level 'ERROR' -Message "windows: CPU section: $($_.Exception.Message)"
+    }
+
+    # --- CPU instantaneous load (one-shot formatted counter) ------------------
+    try {
+        $load = Get-CimInstance -ClassName Win32_PerfFormattedData_PerfOS_Processor -Filter "Name = '_Total'" -ErrorAction Stop
+        Add-Fact 'cpu' 'cpu_load_pct' ([math]::Round($load.PercentProcessorTime, 0))
+    }
+    catch {
+        Write-StackLog -Level 'DEBUG' -Message "windows: cpu load sample unavailable: $($_.Exception.Message)"
     }
 
     # --- Page file -----------------------------------------------------------
@@ -123,6 +134,14 @@ function Get-OsFacts {
         }
         Add-Fact 'disks' 'volume_block_min_bytes' $(if ($null -ne $minBlock) { $minBlock } else { -1 })
         Add-Fact 'disks' 'volume_free_pct_min'    $(if ($null -ne $minFreePct) { $minFreePct } else { -1 })
+
+        foreach ($v in $vols) {
+            $letter = ([string]$v.DriveLetter) -replace ':', ''
+            if ($v.Capacity -gt 0) {
+                Add-Fact 'disks' "volume_${letter}_total_gb" ([math]::Round($v.Capacity / 1GB, 0))
+                Add-Fact 'disks' "volume_${letter}_free_gb"  ([math]::Round($v.FreeSpace / 1GB, 0))
+            }
+        }
     }
     catch {
         $errors.Add("Volumes: $($_.Exception.Message)")
@@ -146,6 +165,51 @@ function Get-OsFacts {
         $errors.Add("Services: $($_.Exception.Message)")
         Write-StackLog -Level 'ERROR' -Message "windows: services section: $($_.Exception.Message)"
     }
+
+    # --- Physical disk media types (SSD/HDD, Server 2012+) --------------------
+    try {
+        $pd = Get-PhysicalDisk -ErrorAction Stop
+        $ssd = @($pd | Where-Object MediaType -eq 'SSD').Count
+        $hdd = @($pd | Where-Object MediaType -eq 'HDD').Count
+        Add-Fact 'disks' 'disk_ssd_count' $ssd
+        Add-Fact 'disks' 'disk_hdd_count' $hdd
+    }
+    catch {
+        Write-StackLog -Level 'DEBUG' -Message "windows: physical disk info unavailable: $($_.Exception.Message)"
+    }
+
+    # --- Network adapters -------------------------------------------------------
+    try {
+        $nics = Get-CimInstance -ClassName Win32_NetworkAdapter -Filter "NetEnabled = true AND PhysicalAdapter = true" -ErrorAction Stop
+        Add-Fact 'network' 'net_adapters_up' $nics.Count
+        $maxSpeed = ($nics | Measure-Object -Property Speed -Maximum).Maximum
+        if ($maxSpeed) { Add-Fact 'network' 'net_link_speed_max_mbps' ([math]::Round($maxSpeed / 1MB, 0)) }
+    }
+    catch {
+        $errors.Add("Network: $($_.Exception.Message)")
+        Write-StackLog -Level 'ERROR' -Message "windows: network section: $($_.Exception.Message)"
+    }
+
+    # --- Virtualization / hardware platform ------------------------------------
+    try {
+        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+        Add-Fact 'virt' 'os_manufacturer' $cs.Manufacturer
+        Add-Fact 'virt' 'os_model'        $cs.Model
+        $hv = 0
+        if ($cs.HypervisorPresent) { $hv = 1 }
+        Add-Fact 'virt' 'os_hypervisor_present' $hv
+    }
+    catch {
+        $errors.Add("Virt: $($_.Exception.Message)")
+        Write-StackLog -Level 'ERROR' -Message "windows: virtualization section: $($_.Exception.Message)"
+    }
+
+    # --- Defender service state -------------------------------------------------
+    try {
+        $svc = Get-Service -Name WinDefend -ErrorAction SilentlyContinue
+        Add-Fact 'antivirus' 'defender_running' $(if ($svc -and $svc.Status -eq 'Running') { 1 } else { 0 })
+    }
+    catch {}
 
     # --- Defender exclusions (best effort; module may be absent on servers) ---
     if (-not (Get-Command Get-MpPreference -ErrorAction SilentlyContinue)) {

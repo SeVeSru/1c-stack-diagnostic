@@ -304,6 +304,164 @@ BEGIN CATCH END CATCH;
 GO
 
 -- ---------------------------------------------------------------------------
+-- ---------------------------------------------------------------------------
+-- 10. Extended: trace flags
+-- ---------------------------------------------------------------------------
+BEGIN TRY
+    DECLARE @tf TABLE (TraceFlag INT, Status INT, [Global] INT, [Session] INT);
+    INSERT @tf EXEC ('DBCC TRACESTATUS(-1) WITH NO_INFOMSGS');
+
+    INSERT #snap
+    SELECT 'ext', 'x_trace_flags', CAST(COUNT(*) AS NVARCHAR(10)) FROM @tf;
+
+    INSERT #snap
+    SELECT 'ext', 'x_trace_flags_list',
+           ISNULL(STUFF((SELECT ', TF' + CAST(TraceFlag AS NVARCHAR(10))
+                         FROM @tf ORDER BY TraceFlag
+                         FOR XML PATH('')), 1, 2, ''), '');
+END TRY
+BEGIN CATCH END CATCH;
+GO
+
+-- ---------------------------------------------------------------------------
+-- 11. Extended: memory pressure (buffer pool vs target, memory grants)
+-- ---------------------------------------------------------------------------
+BEGIN TRY
+    INSERT #snap
+    SELECT 'ext', 'x_total_memory_mb', CAST(CAST(cntr_value / 1024 AS BIGINT) AS NVARCHAR(20))
+    FROM sys.dm_os_performance_counters
+    WHERE counter_name = N'Total Server Memory (KB)' AND instance_name = N'';
+END TRY
+BEGIN CATCH END CATCH;
+
+BEGIN TRY
+    INSERT #snap
+    SELECT 'ext', 'x_target_memory_mb', CAST(CAST(cntr_value / 1024 AS BIGINT) AS NVARCHAR(20))
+    FROM sys.dm_os_performance_counters
+    WHERE counter_name = N'Target Server Memory (KB)' AND instance_name = N'';
+END TRY
+BEGIN CATCH END CATCH;
+
+BEGIN TRY
+    ;WITH mem AS (
+        SELECT
+            SUM(CASE WHEN counter_name = N'Total Server Memory (KB)' THEN cntr_value END) AS tot,
+            SUM(CASE WHEN counter_name = N'Target Server Memory (KB)' THEN cntr_value END) AS tgt
+        FROM sys.dm_os_performance_counters
+        WHERE counter_name IN (N'Total Server Memory (KB)', N'Target Server Memory (KB)')
+          AND instance_name = N''
+    )
+    INSERT #snap
+    SELECT 'ext', 'x_buffer_pool_pct',
+           CAST(CAST(tot * 100.0 / NULLIF(tgt, 0) AS DECIMAL(5, 1)) AS NVARCHAR(20))
+    FROM mem;
+END TRY
+BEGIN CATCH END CATCH;
+
+BEGIN TRY
+    INSERT #snap
+    SELECT 'ext', 'x_memory_grants_pending', CAST(cntr_value AS NVARCHAR(20))
+    FROM sys.dm_os_performance_counters
+    WHERE counter_name = N'Memory Grants Pending' AND instance_name = N'';
+END TRY
+BEGIN CATCH END CATCH;
+
+BEGIN TRY
+    INSERT #snap
+    SELECT 'ext', 'x_memory_grants_outstanding', CAST(cntr_value AS NVARCHAR(20))
+    FROM sys.dm_os_performance_counters
+    WHERE counter_name = N'Memory Grants Outstanding' AND instance_name = N'';
+END TRY
+BEGIN CATCH END CATCH;
+GO
+
+-- ---------------------------------------------------------------------------
+-- 12. Extended: runtime snapshot (blocking, long queries, sessions)
+-- ---------------------------------------------------------------------------
+BEGIN TRY
+    INSERT #snap
+    SELECT 'ext', 'x_blocked_requests', CAST(COUNT(*) AS NVARCHAR(10))
+    FROM sys.dm_exec_requests WHERE blocking_session_id <> 0;
+
+    INSERT #snap
+    SELECT 'ext', 'x_max_blocking_wait_ms', CAST(CAST(ISNULL(MAX(wait_time), 0) AS INT) AS NVARCHAR(20))
+    FROM sys.dm_exec_requests WHERE blocking_session_id <> 0;
+
+    INSERT #snap
+    SELECT 'ext', 'x_long_queries_5s', CAST(COUNT(*) AS NVARCHAR(10))
+    FROM sys.dm_exec_requests
+    WHERE elapsed_time > 5000 AND session_id <> @@SPID;
+
+    INSERT #snap
+    SELECT 'ext', 'x_user_sessions', CAST(COUNT(*) AS NVARCHAR(10))
+    FROM sys.dm_exec_sessions WHERE is_user_process = 1;
+END TRY
+BEGIN CATCH END CATCH;
+GO
+
+-- ---------------------------------------------------------------------------
+-- 13. Extended: database properties sweep
+-- ---------------------------------------------------------------------------
+BEGIN TRY
+    INSERT #snap
+    SELECT 'ext', 'x_page_verify_nonchecksum_count', CAST(COUNT(*) AS NVARCHAR(10))
+    FROM sys.databases
+    WHERE database_id > 4 AND source_database_id IS NULL
+      AND page_verify_option_desc <> N'CHECKSUM';
+END TRY
+BEGIN CATCH END CATCH;
+
+BEGIN TRY
+    INSERT #snap
+    SELECT 'ext', 'x_collation_mismatch_count', CAST(COUNT(*) AS NVARCHAR(10))
+    FROM sys.databases
+    WHERE database_id > 4 AND source_database_id IS NULL
+      AND collation_name <> CAST(SERVERPROPERTY('Collation') AS NVARCHAR(150));
+END TRY
+BEGIN CATCH END CATCH;
+
+BEGIN TRY
+    INSERT #snap
+    SELECT 'ext', 'x_compat_outdated_count', CAST(COUNT(*) AS NVARCHAR(10))
+    FROM sys.databases
+    WHERE database_id > 4 AND source_database_id IS NULL
+      AND compatibility_level < 120;
+END TRY
+BEGIN CATCH END CATCH;
+
+BEGIN TRY
+    INSERT #snap
+    SELECT 'ext', 'x_trustworthy_on_count', CAST(COUNT(*) AS NVARCHAR(10))
+    FROM sys.databases
+    WHERE database_id > 4 AND source_database_id IS NULL
+      AND is_trustworthy_on = 1;
+END TRY
+BEGIN CATCH END CATCH;
+
+BEGIN TRY
+    INSERT #snap
+    SELECT 'ext', 'x_stats_async_off_count', CAST(COUNT(*) AS NVARCHAR(10))
+    FROM sys.databases
+    WHERE database_id > 4 AND source_database_id IS NULL
+      AND is_auto_update_stats_async_on = 0;
+END TRY
+BEGIN CATCH END CATCH;
+GO
+
+-- ---------------------------------------------------------------------------
+-- 14. Extended: query store (SQL Server 2016+; silently skipped on older)
+-- ---------------------------------------------------------------------------
+BEGIN TRY
+    INSERT #snap
+    SELECT 'ext', 'x_qstore_off_count', CAST(COUNT(*) AS NVARCHAR(10))
+    FROM sys.databases
+    WHERE database_id > 4 AND source_database_id IS NULL
+      AND is_query_store_on = 0;
+END TRY
+BEGIN CATCH END CATCH;
+GO
+
+-- ---------------------------------------------------------------------------
 -- Result
 -- ---------------------------------------------------------------------------
 SELECT section, fact_key, fact_value

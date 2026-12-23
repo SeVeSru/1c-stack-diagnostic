@@ -1,7 +1,7 @@
 ﻿{
     "meta":  {
                  "name":  "stack-norms",
-                 "version":  "0.2.0",
+                 "version":  "0.3.0",
                  "comment":  "Пороговые значения для оценки снимка сервера 1С:Предприятие (Windows + кластер + MS SQL Server). Все пороги версии 0.1 - практические ориентиры, помечены в поле source. По мере сверки с методикой ИТС значения и источники уточняются.",
                  "severity_meaning":  {
                                           "critical":  "Требует действий: риск потери данных или заметное замедление работы",
@@ -521,6 +521,150 @@
                       "advice":  "При повторяющихся блокировках разберите технологический журнал и ожидания СУБД на предмет длинных транзакций.",
                       "source":  "практика",
                       "title":  "Сеансы, заблокированные на уровне БД"
+                  },
+                  {
+                      "id":  "mssql_page_verify",
+                      "zone":  "mssql",
+                      "metric":  "x_page_verify_nonchecksum_count",
+                      "check":  {
+                                    "type":  "equals",
+                                    "value":  0
+                                },
+                      "severity":  "warning",
+                      "weight":  4,
+                      "norm_text":  "Все базы используют проверку страниц CHECKSUM",
+                      "impact":  "Без CHECKSUM СУБД не обнаруживает повреждение страниц при чтении — тихая порча данных проходит незамеченной.",
+                      "advice":  "Включите PAGE_VERIFY = CHECKSUM для всех рабочих баз (ALTER DATABASE ... SET PAGE_VERIFY CHECKSUM).",
+                      "source":  "практика; документация Microsoft",
+                      "title":  "Проверка страниц (PAGE_VERIFY)"
+                  },
+                  {
+                      "id":  "mssql_collation",
+                      "zone":  "mssql",
+                      "metric":  "x_collation_mismatch_count",
+                      "check":  {
+                                    "type":  "equals",
+                                    "value":  0
+                                },
+                      "severity":  "warning",
+                      "weight":  4,
+                      "norm_text":  "Коллация всех баз совпадает с коллацией сервера",
+                      "impact":  "Несовпадение коллаций приводит к неявным преобразованиям в запросах между базами — индексы не используются, запросы замедляются.",
+                      "advice":  "Создавайте базы в коллации сервера; для существующих рассмотрите перенос (ALTER DATABASE COLLATE не меняет данные).",
+                      "source":  "практика; документация Microsoft",
+                      "title":  "Совпадение коллаций баз и сервера"
+                  },
+                  {
+                      "id":  "mssql_trustworthy",
+                      "zone":  "mssql",
+                      "metric":  "x_trustworthy_on_count",
+                      "check":  {
+                                    "type":  "equals",
+                                    "value":  0
+                                },
+                      "severity":  "warning",
+                      "weight":  6,
+                      "norm_text":  "Флаг TRUSTWORTHY не включён ни в одной базе",
+                      "impact":  "TRUSTWORTHY ON в базе с владельцем с высокими правами — вектор эскалации привилегий (риски безопасности).",
+                      "advice":  "Отключите: ALTER DATABASE ... SET TRUSTWORTHY OFF; владейте базами через выделенные учётные записи.",
+                      "source":  "практика; документация Microsoft",
+                      "title":  "Флаг TRUSTWORTHY"
+                  },
+                  {
+                      "id":  "mssql_compat",
+                      "zone":  "mssql",
+                      "metric":  "x_compat_outdated_count",
+                      "check":  {
+                                    "type":  "equals",
+                                    "value":  0
+                                },
+                      "severity":  "info",
+                      "weight":  2,
+                      "norm_text":  "Совместимость баз не ниже 120",
+                      "impact":  "Устаревший уровень совместимости лишает базу современных оптимизаций планировщика.",
+                      "advice":  "Обновите compatibility level по плану обновления 1С (сначала на тестовом контуре).",
+                      "source":  "практика",
+                      "title":  "Устаревший уровень совместимости баз"
+                  },
+                  {
+                      "id":  "mssql_qstore",
+                      "zone":  "mssql",
+                      "metric":  "x_qstore_off_count",
+                      "check":  {
+                                    "type":  "equals",
+                                    "value":  0
+                                },
+                      "severity":  "info",
+                      "weight":  2,
+                      "norm_text":  "Query Store включён в рабочих базах",
+                      "impact":  "Без Query Store нет истории планов запросов — диагностика деградаций сложнее.",
+                      "advice":  "Рассмотрите включение Query Store (ALTER DATABASE ... SET QUERY_STORE = ON) на рабочих базах.",
+                      "source":  "практика; документация Microsoft",
+                      "title":  "Query Store"
+                  },
+                  {
+                      "id":  "mssql_stats_async",
+                      "zone":  "mssql",
+                      "metric":  "x_stats_async_off_count",
+                      "check":  {
+                                    "type":  "equals",
+                                    "value":  0
+                                },
+                      "severity":  "info",
+                      "weight":  2,
+                      "norm_text":  "Асинхронное обновление статистик включено (рекомендация для крупных баз 1С)",
+                      "impact":  "Синхронное автообновление статистик может блокировать выполнение запросов в пик нагрузки; асинхронное убирает такие задержки.",
+                      "advice":  "ALTER DATABASE ... SET AUTO_UPDATE_STATISTICS_ASYNC ON.",
+                      "source":  "практика; рекомендации 1С для крупных систем",
+                      "title":  "Асинхронное обновление статистик"
+                  },
+                  {
+                      "id":  "mssql_blocked_now",
+                      "zone":  "mssql",
+                      "metric":  "x_blocked_requests",
+                      "check":  {
+                                    "type":  "equals",
+                                    "value":  0
+                                },
+                      "severity":  "info",
+                      "weight":  2,
+                      "norm_text":  "В момент снимка нет заблокированных запросов",
+                      "impact":  "Заблокированные запросы в срезе — признак конкуренции за данные; повторяющиеся длинные блокировки замедляют проведение.",
+                      "advice":  "При повторяемости — разберите цепочки блокировок (sys.dm_exec_requests) и технологический журнал.",
+                      "source":  "практика",
+                      "title":  "Блокировки в момент снимка"
+                  },
+                  {
+                      "id":  "mssql_memgrants",
+                      "zone":  "mssql",
+                      "metric":  "x_memory_grants_pending",
+                      "check":  {
+                                    "type":  "lte",
+                                    "value":  0
+                                },
+                      "severity":  "info",
+                      "weight":  2,
+                      "norm_text":  "Нет запросов, ожидающих выделения памяти (Memory Grants Pending)",
+                      "impact":  "Ожидающие гранты — признак нехватки памяти для запросов; запросы простаивают до освобождения памяти.",
+                      "advice":  "Проверьте max server memory и тяжёлые запросы с большими грантами (сортировки, хэш-соединения).",
+                      "source":  "практика",
+                      "title":  "Ожидание memory grants"
+                  },
+                  {
+                      "id":  "mssql_deep_pagelocks",
+                      "zone":  "mssql",
+                      "metric":  "deep_page_locks_off_pct",
+                      "check":  {
+                                    "type":  "lte",
+                                    "value":  1
+                                },
+                      "severity":  "warning",
+                      "weight":  4,
+                      "norm_text":  "Страничные блокировки (page locks) разрешены на индексах базы",
+                      "impact":  "Выключенные page locks на индексах крупных таблиц увеличивают фрагментацию и объём захватов при массовых вставках 1С (8.3.22+).",
+                      "advice":  "ALTER INDEX ... SET (ALLOW_PAGE_LOCKS = ON) для индексов, где блокировки были сняты.",
+                      "source":  "практика",
+                      "title":  "Страничные блокировки индексов (углублённый анализ)"
                   }
               ]
 }

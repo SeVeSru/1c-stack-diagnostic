@@ -209,6 +209,137 @@ BEGIN CATCH END CATCH;
 GO
 
 -- ---------------------------------------------------------------------------
+-- ---------------------------------------------------------------------------
+-- 6. Worst indexes (top 5 by fragmentation, from 128 pages)
+-- ---------------------------------------------------------------------------
+DECLARE @dbid int = DB_ID();
+BEGIN TRY
+    ;WITH fr AS (
+        SELECT ROW_NUMBER() OVER (ORDER BY ips.avg_fragmentation_in_percent DESC) AS rn,
+               ips.avg_fragmentation_in_percent AS pct,
+               ips.page_count,
+               OBJECT_SCHEMA_NAME(ips.object_id, @dbid) AS sch,
+               OBJECT_NAME(ips.object_id, @dbid) AS tbl,
+               i.name AS idx
+        FROM sys.dm_db_index_physical_stats(@dbid, NULL, NULL, NULL, 'SAMPLED') AS ips
+        JOIN sys.indexes AS i ON i.object_id = ips.object_id AND i.index_id = ips.index_id
+        WHERE ips.index_id > 0 AND ips.page_count >= 128
+    )
+    INSERT #deep
+    SELECT 'deep', 'deep_worst_index_' + CAST(rn AS NVARCHAR(10)),
+           sch + '.' + tbl + ' · ' + ISNULL(idx, '?') + ' · '
+           + CAST(CAST(pct AS DECIMAL(5,1)) AS NVARCHAR(10)) + '% · '
+           + CAST(page_count AS NVARCHAR(20)) + ' pages'
+    FROM fr WHERE rn <= 5;
+END TRY
+BEGIN CATCH END CATCH;
+GO
+
+-- ---------------------------------------------------------------------------
+-- 7. Page locks (important for 1C 8.3.22+)
+-- ---------------------------------------------------------------------------
+BEGIN TRY
+    ;WITH pl AS (
+        SELECT COUNT(*) AS total,
+               SUM(CASE WHEN allow_page_locks = 0 THEN 1 ELSE 0 END) AS off_cnt
+        FROM sys.indexes WHERE type IN (1, 2)
+    )
+    INSERT #deep
+    SELECT 'deep', 'deep_page_locks_off_pct',
+           CAST(CAST(off_cnt * 100.0 / NULLIF(total, 0) AS DECIMAL(5,1)) AS NVARCHAR(20))
+    FROM pl WHERE total > 0;
+
+    INSERT #deep
+    SELECT 'deep', 'deep_page_locks_off_count',
+           CAST(off_cnt AS NVARCHAR(10))
+    FROM pl WHERE total > 0;
+END TRY
+BEGIN CATCH END CATCH;
+GO
+
+-- ---------------------------------------------------------------------------
+-- 8. Worst statistics (top 5 stale: oldest update among tables > 10000 rows)
+-- ---------------------------------------------------------------------------
+BEGIN TRY
+    ;WITH st AS (
+        SELECT ROW_NUMBER() OVER (ORDER BY sp.last_updated ASC) AS rn,
+               OBJECT_SCHEMA_NAME(s.object_id) + '.' + OBJECT_NAME(s.object_id) AS tbl,
+               s.name AS stat,
+               DATEDIFF(DAY, sp.last_updated, GETDATE()) AS age_days,
+               sp.modification_counter AS mods
+        FROM sys.stats AS s
+        JOIN sys.objects AS o ON o.object_id = s.object_id AND o.is_ms_shipped = 0
+        CROSS APPLY sys.dm_db_stats_properties(s.object_id, s.stats_id) AS sp
+        WHERE sp.rows > 10000
+    )
+    INSERT #deep
+    SELECT 'deep', 'deep_worst_stat_' + CAST(rn AS NVARCHAR(10)),
+           tbl + ' · ' + stat + ' · обновлена ' + CAST(age_days AS NVARCHAR(10))
+           + ' дн. назад · изменений ' + CAST(mods AS NVARCHAR(20))
+    FROM st WHERE rn <= 5;
+END TRY
+BEGIN CATCH END CATCH;
+GO
+
+-- ---------------------------------------------------------------------------
+-- 9. Largest tables (top 5, from 1 GB)
+-- ---------------------------------------------------------------------------
+BEGIN TRY
+    ;WITH lt AS (
+        SELECT ROW_NUMBER() OVER (ORDER BY SUM(ps.reserved_page_count) DESC) AS rn,
+               OBJECT_NAME(ps.object_id) AS tbl,
+               SUM(ps.reserved_page_count) * 8 / 1024 AS size_mb,
+               SUM(CASE WHEN ps.index_id IN (0, 1) THEN ps.row_count ELSE 0 END) AS rows_cnt
+        FROM sys.dm_db_partition_stats AS ps
+        WHERE ps.index_id IN (0, 1)
+        GROUP BY ps.object_id
+        HAVING SUM(ps.reserved_page_count) * 8 / 1024 >= 1024
+    )
+    INSERT #deep
+    SELECT 'deep', 'deep_largest_table_' + CAST(rn AS NVARCHAR(10)),
+           tbl + ' · ' + CAST(size_mb AS NVARCHAR(20)) + ' MB · '
+           + CAST(rows_cnt AS NVARCHAR(30)) + ' rows'
+    FROM lt WHERE rn <= 5;
+END TRY
+BEGIN CATCH END CATCH;
+GO
+
+-- ---------------------------------------------------------------------------
+-- 10. Database scoped configurations (SQL Server 2016+; skipped on older)
+-- ---------------------------------------------------------------------------
+BEGIN TRY
+    INSERT #deep
+    SELECT 'deep', 'deep_dsc_maxdop', CAST(value AS NVARCHAR(20))
+    FROM sys.database_scoped_configurations WHERE name = N'MAXDOP';
+
+    INSERT #deep
+    SELECT 'deep', 'deep_dsc_legacy_ce', CAST(CAST(value AS INT) AS NVARCHAR(20))
+    FROM sys.database_scoped_configurations WHERE name = N'LEGACY_CARDINALITY_ESTIMATION';
+
+    INSERT #deep
+    SELECT 'deep', 'deep_dsc_param_sniffing', CAST(CAST(value AS INT) AS NVARCHAR(20))
+    FROM sys.database_scoped_configurations WHERE name = N'PARAMETER_SNIFFING';
+END TRY
+BEGIN CATCH END CATCH;
+GO
+
+-- ---------------------------------------------------------------------------
+-- 11. File layout of this database
+-- ---------------------------------------------------------------------------
+BEGIN TRY
+    INSERT #deep
+    SELECT 'deep', 'deep_data_files_count', CAST(COUNT(*) AS NVARCHAR(10))
+    FROM sys.database_files WHERE type_desc = N'ROWS' AND state_desc <> N'OFFLINE';
+
+    INSERT #deep
+    SELECT 'deep', 'deep_log_size_mb',
+           CAST(CAST(SUM(CAST(size AS BIGINT)) * 8 / 1024 AS BIGINT) AS NVARCHAR(20))
+    FROM sys.database_files WHERE type_desc = N'LOG' AND state_desc <> N'OFFLINE';
+END TRY
+BEGIN CATCH END CATCH;
+GO
+
+-- ---------------------------------------------------------------------------
 -- Result
 -- ---------------------------------------------------------------------------
 SELECT section, fact_key, fact_value
