@@ -380,9 +380,11 @@ if ($allErrors.Count -gt 0) {
     foreach ($e in $allErrors) {
         Write-Host "Внимание: $e" -ForegroundColor DarkYellow
         Write-StackLog -Level 'ERROR' -Message "collector error: $e"
+        if ($e -match 'Login failed|не удалось войти') {
+            Write-Host '         Подсказка: проверьте SQL-логин и пароль этого сервера (запустите заново с -Interactive).' -ForegroundColor Yellow
+        }
     }
 }
-
 }
 finally {
     if ($rasPid -gt 0) {

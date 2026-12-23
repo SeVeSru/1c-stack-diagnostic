@@ -190,6 +190,24 @@ function Get-OsFacts {
         Write-StackLog -Level 'ERROR' -Message "windows: network section: $($_.Exception.Message)"
     }
 
+    # --- SQL Server service account and CPU share ------------------------------
+    try {
+        $sqlsvc = Get-CimInstance -ClassName Win32_Service -ErrorAction Stop |
+            Where-Object { $_.Name -eq 'MSSQLSERVER' -or $_.Name -like 'MSSQL$*' } |
+            Select-Object -First 1
+        if ($sqlsvc) {
+            Add-Fact 'services' 'sql_service_account' $sqlsvc.StartName
+            $pcpu = Get-CimInstance -ClassName Win32_PerfFormattedData_PerfProc_Process -ErrorAction Stop |
+                Where-Object { $_.Name -like 'sqlservr*' }
+            if ($pcpu) {
+                Add-Fact 'services' 'sql_cpu_pct' ([math]::Round(($pcpu | Measure-Object -Property PercentProcessorTime -Sum).Sum, 0))
+            }
+        }
+    }
+    catch {
+        Write-StackLog -Level 'DEBUG' -Message "windows: sql service info unavailable: $($_.Exception.Message)"
+    }
+
     # --- Virtualization / hardware platform ------------------------------------
     try {
         $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop

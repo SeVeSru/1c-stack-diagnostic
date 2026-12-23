@@ -469,6 +469,34 @@ function Get-ClusterFacts {
         }
     }
 
+    # --- working servers (ITSA check-list: only production servers in the cluster) ----
+    $servers = Invoke-Rac -Commands @('server', 'list') -ObjectOpts @("--cluster=$clusterId")
+    Add-Fact 'cluster' 'working_servers_count' $servers.Records.Count
+
+    # --- infobase names (non-production base detection) -----------------------------
+    $ibNames = @()
+    foreach ($ib in $infobases.Records) {
+        $n = $ib['name']
+        if (-not [string]::IsNullOrWhiteSpace($n)) { $ibNames += $n }
+    }
+    if ($ibNames.Count -gt 0) {
+        Add-Fact 'cluster' 'cluster_infobase_names' (($ibNames | Select-Object -First 30) -join ', ')
+    }
+
+    # --- techlog (logcfg.xml) configured? (ITSA check-list) ---------------------------
+    $techlog = 0
+    $confCandidates = @(
+        'C:\Program Files\1cv8\conf\logcfg.xml',
+        'C:\Program Files (x86)\1cv8\conf\logcfg.xml'
+    )
+    foreach ($plat in (Get-ChildItem 'C:\Program Files\1cv8' -Directory -ErrorAction SilentlyContinue)) {
+        $confCandidates += (Join-Path $plat.FullName 'conf\logcfg.xml')
+    }
+    foreach ($cand in $confCandidates) {
+        if (Test-Path $cand) { $techlog = 1; break }
+    }
+    Add-Fact 'cluster' 'techlog_configured' $techlog
+
     # --- sessions ----------------------------------------------------------------
     $sessions = Invoke-Rac -Commands @('session', 'list') -ObjectOpts @("--cluster=$clusterId")
     Add-Fact 'sessions' 'sessions_total' $sessions.Records.Count

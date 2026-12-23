@@ -105,7 +105,11 @@ function New-StackReport {
         @('cluster', 'cluster_name',    'Кластер'),
         @('mssql',   'sql_version',     'SQL Server'),
         @('mssql',   'sql_edition',     'Редакция SQL'),
-        @('mssql',   'cpu_count',       'Ядер SQL (вирт.)')
+        @('mssql',   'cpu_count',       'Ядер SQL (вирт.)'),
+        @('cluster', 'infobases_count', 'Баз в кластере'),
+        @('cluster', 'process_count',   'Рабочих процессов'),
+        @('cluster', 'sessions_total',  'Сеансов'),
+        @('cluster', 'cluster_kill_problem_processes', 'kill-problem-processes')
     )
     $factIndex = @{}
     foreach ($f in $Facts) { $factIndex["$($f.zone).$($f.key)"] = $f }
@@ -144,6 +148,10 @@ function New-StackReport {
         [void]$sb.Append((ConvertTo-HtmlSafe $f.title)).AppendLine('</div>')
 
         $actual = $(if ([string]$f.actual -ne '' -and $null -ne $f.actual) { [string]$f.actual } else { 'нет данных' })
+        if ($f.id -eq 'win_power_plan' -and $actual -match '^[0-9a-f-]{36}$') {
+            $pn = $factIndex['windows.power_plan_name']
+            if ($pn -and [string]$pn.value -ne '') { $actual = "$actual ($([string]$pn.value))" }
+        }
         [void]$sb.Append('<div class="row"><b class="k">Измерено:</b>').Append((ConvertTo-HtmlSafe $actual)).AppendLine('</div>')
         [void]$sb.Append('<div class="row"><b class="k">Норма:</b>').Append((ConvertTo-HtmlSafe $f.norm)).AppendLine('</div>')
         if ([string]$f.impact -ne '-') {
@@ -154,6 +162,47 @@ function New-StackReport {
         }
         [void]$sb.Append('<div class="src">Источник порога: ').Append((ConvertTo-HtmlSafe $f.source)).Append('</div>')
         [void]$sb.AppendLine('</div>')
+    }
+
+    # --- deep analysis tables --------------------------------------------------------
+    $deepTables = @(
+        @{ title = 'Топ-5 фрагментированных индексов';      prefix = 'deep_worst_index_';   header = 'Объект' },
+        @{ title = 'Топ-5 устаревших статистик';            prefix = 'deep_worst_stat_';    header = 'Статистика' },
+        @{ title = 'Крупнейшие таблицы базы';               prefix = 'deep_largest_table_'; header = 'Таблица' }
+    )
+    $hasDeep = @($Facts | Where-Object { $_.key -like 'deep_*' }).Count
+    if ($hasDeep -gt 0) {
+        [void]$sb.AppendLine('<h2>Углублённый анализ базы</h2>')
+        $dbName = $factIndex['mssql.deep_db_name']
+        if ($dbName -and [string]$dbName.value -ne '') {
+            [void]$sb.Append('<div class="meta">База: ').Append((ConvertTo-HtmlSafe $dbName.value)).Append('</div>')
+        }
+
+        foreach ($dt in $deepTables) {
+            $rows = @($Facts | Where-Object { $_.key -like ($dt.prefix + '*') } | Sort-Object key)
+            if ($rows.Count -eq 0) { continue }
+            [void]$sb.Append('<details open><summary>').Append((ConvertTo-HtmlSafe $dt.title)).Append('</summary>')
+            [void]$sb.AppendLine('<table class="facts"><tr><th>')
+            [void]$sb.Append((ConvertTo-HtmlSafe $dt.header)).Append('</th><th>Значение</th></tr>')
+            foreach ($r in $rows) {
+                [void]$sb.Append('<tr><td>').Append((ConvertTo-HtmlSafe $r.key)).Append('</td><td>')
+                [void]$sb.Append((ConvertTo-HtmlSafe $r.value)).AppendLine('</td></tr>')
+            }
+            [void]$sb.AppendLine('</table></details>')
+        }
+
+        # 1C workload profile grid
+        $profile = @($Facts | Where-Object { $_.key -like 'deep_1c_*' } | Sort-Object key)
+        if ($profile.Count -gt 0) {
+            [void]$sb.AppendLine('<details open><summary>Профиль 1С по типам объектов</summary>')
+            [void]$sb.AppendLine('<table class="facts"><tr><th>Тип</th><th>Состав</th></tr>')
+            foreach ($r in $profile) {
+                $type = ([string]$r.key) -replace '^deep_1c_', ''
+                [void]$sb.Append('<tr><td>').Append((ConvertTo-HtmlSafe $type)).Append('</td><td>')
+                [void]$sb.Append((ConvertTo-HtmlSafe $r.value)).AppendLine('</td></tr>')
+            }
+            [void]$sb.AppendLine('</table></details>')
+        }
     }
 
     # --- raw facts appendix ----------------------------------------------------------
