@@ -55,6 +55,7 @@ if ($RulesPath -eq '') { $RulesPath = Join-Path $scriptRoot 'norms\norms.json' }
 . (Join-Path $scriptRoot 'modules\Get-ClusterFacts.ps1')
 . (Join-Path $scriptRoot 'modules\Invoke-NormsEvaluation.ps1')
 . (Join-Path $scriptRoot 'modules\New-StackReport.ps1')
+. (Join-Path $scriptRoot 'modules\Export-StackMarkdown.ps1')
 
 if (-not (Test-Path $RulesPath)) { throw "Rules catalogue not found: $RulesPath" }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -375,6 +376,10 @@ if (-not $NoHtml) {
     # Open the report in the default browser
     Start-Process $htmlFile | Out-Null
 }
+$mdFile = Join-Path $OutDir ("stack-report-{0}.md" -f $stamp)
+Export-StackMarkdown -Meta $meta -Facts $allFacts -Evaluation $evaluation -OutFile $mdFile
+Write-Host "Выгрузка (MD):   $mdFile" -ForegroundColor Green
+Write-StackLog -Level 'INFO' -Message "markdown written: $mdFile"
 
 if ($allErrors.Count -gt 0) {
     foreach ($e in $allErrors) {

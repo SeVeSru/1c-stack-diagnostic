@@ -38,6 +38,7 @@ irm https://raw.githubusercontent.com/SeVeSru/1c-stack-diagnostic/main/install.p
 
 - `stack-snapshot-<дата-время>.json` — снимок показателей;
 - `stack-snapshot-<дата-время>.html` — отчёт с индексом конфигурации;
+- `stack-report-<дата-время>.md` — выгрузка в Markdown для вставки в ИИ (ChatGPT/Claude и т.п.) с заданием для анализа;
 - `logs\stack-diag-<дата-время>.log` — журнал запуска (команды `rac`, вывод
   `sqlcmd`, разобранные значения) для разбора ошибок.
 
